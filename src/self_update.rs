@@ -1,0 +1,1107 @@
+//! Replacing the app with a downloaded release: checking the download and taking the app out of the archive.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{Cursor, ErrorKind, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use sha2::{Digest, Sha256};
+
+/// The archive format of a release file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveKind {
+    Zip,
+    TarGz,
+}
+
+/// What the item to extract is: a file, or a directory with everything under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemKind {
+    File,
+    Dir,
+}
+
+/// The format of a release file from its name (`.zip` or `.tar.gz`); `None` for anything else.
+pub fn archive_kind(name: &str) -> Option<ArchiveKind> {
+    if name.ends_with(".zip") {
+        Some(ArchiveKind::Zip)
+    } else if name.ends_with(".tar.gz") {
+        Some(ArchiveKind::TarGz)
+    } else {
+        None
+    }
+}
+
+/// Fails unless the SHA-256 of `data` is `expected`.
+pub fn verify_sha256(data: &[u8], expected: &[u8; 32]) -> Result<()> {
+    if Sha256::digest(data).as_slice() != expected.as_slice() {
+        bail!("ダウンロードしたファイルのハッシュ（SHA-256）が一致しません");
+    }
+    Ok(())
+}
+
+/// Extracts `<top>/<item>` from the archive into `dest`, and returns `dest/<item>`. The item is a file or a directory
+/// with everything under it, as `item_kind` says. Entries elsewhere in the archive are ignored.
+///
+/// Fails, writing nothing, when the archive has no such item, when the item is not of `item_kind`, when `dest/<item>`
+/// already exists, or when something under the item is not a plain file or folder: a link, a path given twice or as
+/// both a file and a folder, or a path with a part that is not an ordinary name (`..`, `.`, a root or drive prefix, an
+/// empty part, one containing `\` or a NUL, or, in a tar.gz, one that is not UTF-8; a zip's names are decoded as UTF-8
+/// where the bytes are valid UTF-8 and as CP437 otherwise, so they never fail that way). A zip is also refused when any
+/// two of its entries, under the item or not, have the same name bytes: its reader keeps only one of them, so the
+/// repeat cannot be told apart later.
+/// If writing fails, what was written is removed again.
+///
+/// Files get mode 0o755 if the archive marks them executable and 0o644 otherwise (Unix only).
+pub fn extract_item(data: &[u8], kind: ArchiveKind, top: &str, item: &str, item_kind: ItemKind, dest: &Path) -> Result<PathBuf> {
+    let target = dest.join(item);
+    ensure_absent(&target)?;
+    let found = match kind {
+        ArchiveKind::Zip => collect_zip(data, top, item)?,
+        ArchiveKind::TarGz => collect_tar_gz(data, top, item)?,
+    };
+    if found.is_empty() {
+        bail!("アーカイブに {top}/{item} がありません");
+    }
+    check_item_kind(&found, item_kind, top, item)?;
+    check_layout(&found, top, item)?;
+    install(&found, item, dest, &target)?;
+    Ok(target)
+}
+
+/// Fails unless nothing is at `target`, not even a link that points nowhere. Failing to look is a failure too, rather
+/// than a sign that nothing is there.
+fn ensure_absent(target: &Path) -> Result<()> {
+    match fs::symlink_metadata(target) {
+        Ok(_) => bail!("展開先に既にあります: {}", target.display()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("展開先を確かめられません: {}", target.display())),
+    }
+}
+
+/// An entry at or under the item, with its path below the item.
+struct Found {
+    rel: Vec<String>,
+    content: Content,
+}
+
+enum Content {
+    Dir,
+    File { data: Vec<u8>, executable: bool },
+}
+
+/// The parts of `path` below `<top>/<item>`; `None` when the entry is elsewhere in the archive. Fails on a part that
+/// is not an ordinary name.
+///
+/// The path is taken as it stands in the archive, not through `enclosed_name` and the like, which would quietly drop
+/// a `..` and so hide it from this check.
+fn parts_below_item(path: &[u8], is_dir: bool, top: &str, item: &str) -> Result<Option<Vec<String>>> {
+    let mut parts: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
+    if is_dir && parts.last().is_some_and(|p| p.is_empty()) {
+        parts.pop();
+    }
+    let [first, second, rest @ ..] = parts.as_slice() else {
+        return Ok(None);
+    };
+    if *first != top.as_bytes() || *second != item.as_bytes() {
+        return Ok(None);
+    }
+    rest.iter().map(|part| ordinary_name(part, path)).collect::<Result<Vec<_>>>().map(Some)
+}
+
+fn ordinary_name(part: &[u8], path: &[u8]) -> Result<String> {
+    let name = std::str::from_utf8(part).ok();
+    let ordinary = name.is_some_and(|name| {
+        // `\` separates parts on Windows, where it would let `dest.join` leave the folder. A NUL cannot be in a file
+        // name, and would only fail once writing has begun.
+        if name.contains(['\\', '\0']) {
+            return false;
+        }
+        let mut components = Path::new(name).components();
+        matches!((components.next(), components.next()), (Some(Component::Normal(_)), None))
+    });
+    match name {
+        Some(name) if ordinary => Ok(name.to_owned()),
+        _ => bail!("アーカイブ内のパスが不正です: {}", String::from_utf8_lossy(path)),
+    }
+}
+
+fn collect_zip(data: &[u8], top: &str, item: &str) -> Result<Vec<Found>> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(data)).context("zip を開けません")?;
+    // The zip crate keeps one entry per name and lets a later one replace an earlier one, so a repeat has to be caught
+    // here, before the entries are read. It is not told where, so the whole archive is refused, not just the item.
+    if archive.has_duplicate_names() {
+        bail!("アーカイブに同じパスの項目が複数あります");
+    }
+    let mut found = Vec::new();
+    for i in 0..archive.len() {
+        // Entries are told apart by name before any is opened: one outside the item may be one that cannot be opened.
+        let name = archive.name_for_index(i).ok_or_else(|| anyhow!("zip の項目を読めません"))?;
+        let name = name.context("zip の項目を読めません")?.into_owned();
+        let Some(rel) = parts_below_item(name.as_bytes(), name.ends_with('/'), top, item)? else {
+            continue;
+        };
+        let mut file = archive.by_index(i).with_context(|| format!("zip の項目を読めません: {name}"))?;
+        if file.is_symlink() {
+            bail!("シンボリックリンクは展開できません: {name}");
+        }
+        let content = if file.is_dir() {
+            Content::Dir
+        } else {
+            let executable = file.unix_mode().is_some_and(|mode| mode & 0o111 != 0);
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).with_context(|| format!("zip の項目を読めません: {name}"))?;
+            Content::File { data, executable }
+        };
+        found.push(Found { rel, content });
+    }
+    Ok(found)
+}
+
+fn collect_tar_gz(data: &[u8], top: &str, item: &str) -> Result<Vec<Found>> {
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(data));
+    let mut found = Vec::new();
+    for entry in archive.entries().context("tar.gz を開けません")? {
+        let mut entry = entry.context("tar.gz の項目を読めません")?;
+        let entry_type = entry.header().entry_type();
+        let path = entry.path_bytes().into_owned();
+        let Some(rel) = parts_below_item(&path, entry_type.is_dir(), top, item)? else {
+            continue;
+        };
+        let content = if entry_type.is_dir() {
+            Content::Dir
+        } else if entry_type.is_file() {
+            let executable = entry.header().mode().is_ok_and(|mode| mode & 0o111 != 0);
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).with_context(|| format!("tar.gz の項目を読めません: {}", String::from_utf8_lossy(&path)))?;
+            Content::File { data, executable }
+        } else {
+            bail!("ファイルでもフォルダでもない項目は展開できません: {}", String::from_utf8_lossy(&path));
+        };
+        found.push(Found { rel, content });
+    }
+    Ok(found)
+}
+
+/// Fails unless the item is what `item_kind` says: the entry for the item itself is a file, or it is not.
+fn check_item_kind(found: &[Found], item_kind: ItemKind, top: &str, item: &str) -> Result<()> {
+    let is_file = found.iter().any(|f| f.rel.is_empty() && matches!(f.content, Content::File { .. }));
+    match item_kind {
+        ItemKind::Dir if is_file => bail!("アーカイブの {top}/{item} はフォルダではありません"),
+        ItemKind::File if !is_file => bail!("アーカイブの {top}/{item} はファイルではありません"),
+        _ => Ok(()),
+    }
+}
+
+/// The path of an entry as it is in the archive, from the path `rel` below the item.
+fn archive_path(top: &str, item: &str, rel: &[String]) -> String {
+    let mut path = format!("{top}/{item}");
+    for part in rel {
+        path.push('/');
+        path.push_str(part);
+    }
+    path
+}
+
+/// Fails on entries that cannot all be written: a path given twice as a file, or as both a file and a folder.
+fn check_layout(found: &[Found], top: &str, item: &str) -> Result<()> {
+    let mut files = BTreeSet::new();
+    let mut dirs = BTreeSet::new();
+    for f in found {
+        for n in 0..f.rel.len() {
+            dirs.insert(&f.rel[..n]);
+        }
+        match f.content {
+            Content::Dir => {
+                dirs.insert(&f.rel[..]);
+            }
+            Content::File { .. } => {
+                if !files.insert(&f.rel[..]) {
+                    bail!("アーカイブに同じパスの項目が複数あります: {}", archive_path(top, item, &f.rel));
+                }
+            }
+        }
+    }
+    match files.iter().find(|path| dirs.contains(**path)) {
+        Some(path) => Err(anyhow!("アーカイブでファイルとフォルダのパスが重なっています: {}", archive_path(top, item, path))),
+        None => Ok(()),
+    }
+}
+
+/// Writes `found` as `dest/<item>`. It is written under a new folder in `dest` whose name starts with `.` and moved
+/// into place last, so that a failure along the way leaves nothing in `dest` that would make the next try fail on
+/// "already exists". (The folder is only hidden where a leading `.` hides it: not on Windows.)
+fn install(found: &[Found], item: &str, dest: &Path, target: &Path) -> Result<()> {
+    // Removes the folder on every way out, a panic in `write_found` included. After a move the folder is empty; after a
+    // failure it holds what was written. If removing it fails there is nothing more to do, and the error to report is
+    // the one returned.
+    let staging = Staging(create_staging_dir(dest, item)?);
+    let written = staging.0.join(item);
+    write_found(found, &written)?;
+    // The look just below and the move are not one step: something that appears at `target` in between is replaced when
+    // the item is a file and a file appears there (Unix and Windows), or when the item is a folder and an empty folder
+    // appears there (Unix only). That is accepted: whoever can write into `dest` can rewrite the app itself, so the
+    // window gives them nothing more.
+    ensure_absent(target)?;
+    fs::rename(&written, target).with_context(|| format!("展開したものを移せません: {}", target.display()))
+}
+
+/// A folder made for writing into, removed with everything in it when dropped.
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The name of the folder `create_staging_dir` tries as number `n` for `item` in the process `pid`.
+fn staging_name(item: &str, pid: u32, n: u32) -> String {
+    format!(".{item}.partial-{pid}-{n}")
+}
+
+/// Creates a new empty folder in `dest`, one that did not exist before.
+fn create_staging_dir(dest: &Path, item: &str) -> Result<PathBuf> {
+    let pid = std::process::id();
+    for n in 0..100 {
+        let staging = dest.join(staging_name(item, pid, n));
+        match fs::create_dir(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e).with_context(|| format!("展開用のフォルダを作れません: {}", staging.display())),
+        }
+    }
+    bail!("展開用のフォルダを作れません: {}", dest.display())
+}
+
+fn write_found(found: &[Found], root: &Path) -> Result<()> {
+    for f in found {
+        let mut path = root.to_path_buf();
+        path.extend(&f.rel);
+        match &f.content {
+            Content::Dir => fs::create_dir_all(&path).with_context(|| format!("フォルダを作れません: {}", path.display()))?,
+            Content::File { data, executable } => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).with_context(|| format!("フォルダを作れません: {}", parent.display()))?;
+                }
+                write_file(&path, data, *executable).with_context(|| format!("ファイルを書き込めません: {}", path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes a new file and flushes it to the disk, so that the file is complete before it is put in the app's place.
+fn write_file(path: &Path, data: &[u8], executable: bool) -> std::io::Result<()> {
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(data)?;
+    set_executable_bit(&file, executable)?;
+    file.sync_all()
+}
+
+#[cfg(unix)]
+fn set_executable_bit(file: &fs::File, executable: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    file.set_permissions(fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 }))
+}
+
+#[cfg(not(unix))]
+fn set_executable_bit(_file: &fs::File, _executable: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fs;
+    use std::io::{Cursor, Write};
+
+    #[test]
+    fn archive_kind_is_zip_for_a_zip_name() {
+        let kind = archive_kind("loudnorm-v0.5.0-x86_64-pc-windows-msvc.zip");
+
+        assert_eq!(kind, Some(ArchiveKind::Zip));
+    }
+
+    #[test]
+    fn archive_kind_is_tar_gz_for_a_tar_gz_name() {
+        let kind = archive_kind("loudnorm-v0.5.0-x86_64-unknown-linux-gnu.tar.gz");
+
+        assert_eq!(kind, Some(ArchiveKind::TarGz));
+    }
+
+    #[test]
+    fn archive_kind_is_none_for_a_name_that_ends_neither_with_zip_nor_with_tar_gz() {
+        for name in [
+            "loudnorm-v0.5.0-x86_64-unknown-linux-gnu.tar",
+            "loudnorm-v0.5.0-x86_64-unknown-linux-gnu.tgz",
+            "loudnorm-v0.5.0-x86_64-unknown-linux-gnu",
+        ] {
+            let kind = archive_kind(name);
+
+            assert_eq!(kind, None, "{name}");
+        }
+    }
+
+    /// SHA-256 of no bytes.
+    const SHA256_EMPTY: [u8; 32] = [
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24, //
+        0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+    ];
+    /// SHA-256 of `abc`.
+    const SHA256_ABC: [u8; 32] = [
+        0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23, //
+        0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+    ];
+
+    #[test]
+    fn verify_sha256_accepts_data_with_the_expected_hash() {
+        for (data, expected) in [(&b""[..], SHA256_EMPTY), (&b"abc"[..], SHA256_ABC)] {
+            let result = verify_sha256(data, &expected);
+
+            assert!(result.is_ok(), "{data:?}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn verify_sha256_rejects_data_one_byte_off_the_expected_hash() {
+        let mut last_byte_off = SHA256_ABC;
+        last_byte_off[31] ^= 1;
+
+        for (data, expected) in [(&b"abd"[..], SHA256_ABC), (&b"abc"[..], last_byte_off)] {
+            let result = verify_sha256(data, &expected);
+
+            assert!(result.is_err(), "{data:?} against {expected:02x?}");
+        }
+    }
+
+    const TOP: &str = "loudnorm-v0.5.0-x";
+
+    /// One item of a test archive. Paths go into the archive exactly as written, unusual ones included.
+    enum Entry<'a> {
+        /// A regular file with its contents and its Unix mode.
+        File(&'a str, &'a [u8], u32),
+        Dir(&'a str),
+        /// A symbolic link and where it points.
+        Symlink(&'a str, &'a str),
+        /// A tar hard link and the archive path it links to (zip has none).
+        HardLink(&'a str, &'a str),
+        /// A zip file made on DOS or Windows: it has no Unix mode, only these DOS attributes (tar has no such entry).
+        DosFile(&'a str, &'a [u8], u32),
+        /// A tar regular file whose path is not UTF-8 (a zip decodes its names, so it has no such entry).
+        NonUtf8File(&'a [u8], &'a [u8]),
+    }
+
+    fn archive(kind: ArchiveKind, entries: &[Entry]) -> Vec<u8> {
+        match kind {
+            ArchiveKind::Zip => zip_archive(entries),
+            ArchiveKind::TarGz => tar_gz_archive(entries),
+        }
+    }
+
+    fn zip_archive(entries: &[Entry]) -> Vec<u8> {
+        let mut w = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for entry in entries {
+            match *entry {
+                Entry::File(path, data, mode) => {
+                    w.start_file(path, options.unix_permissions(mode)).unwrap();
+                    w.write_all(data).unwrap();
+                }
+                Entry::Dir(path) => w.add_directory(path, options).unwrap(),
+                Entry::Symlink(path, target) => w.add_symlink(path, target, options).unwrap(),
+                Entry::HardLink(..) => panic!("a zip has no hard links"),
+                Entry::DosFile(path, data, attributes) => {
+                    w.start_file(path, options.system(zip::System::Dos).external_attributes(attributes)).unwrap();
+                    w.write_all(data).unwrap();
+                }
+                Entry::NonUtf8File(..) => panic!("a zip name is decoded, never left non-UTF-8"),
+            }
+        }
+        w.finish().unwrap().into_inner()
+    }
+
+    fn tar_gz_archive(entries: &[Entry]) -> Vec<u8> {
+        let mut b = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()));
+        for entry in entries {
+            let mut h = tar::Header::new_gnu();
+            let (path, data): (&[u8], &[u8]) = match *entry {
+                Entry::File(path, data, mode) => {
+                    h.set_entry_type(tar::EntryType::Regular);
+                    h.set_mode(mode);
+                    (path.as_bytes(), data)
+                }
+                Entry::Dir(path) => {
+                    h.set_entry_type(tar::EntryType::Directory);
+                    h.set_mode(0o755);
+                    (path.as_bytes(), b"")
+                }
+                Entry::Symlink(path, target) => {
+                    h.set_entry_type(tar::EntryType::Symlink);
+                    h.set_mode(0o777);
+                    h.set_link_name(target).unwrap();
+                    (path.as_bytes(), b"")
+                }
+                Entry::HardLink(path, target) => {
+                    h.set_entry_type(tar::EntryType::Link);
+                    h.set_mode(0o644);
+                    h.set_link_name(target).unwrap();
+                    (path.as_bytes(), b"")
+                }
+                Entry::DosFile(..) => panic!("a tar has no DOS attributes"),
+                Entry::NonUtf8File(path, data) => {
+                    h.set_entry_type(tar::EntryType::Regular);
+                    h.set_mode(0o644);
+                    (path, data)
+                }
+            };
+            // Header::set_path refuses `..`, so the name is copied in as is.
+            h.as_old_mut().name[..path.len()].copy_from_slice(path);
+            h.set_size(data.len() as u64);
+            h.set_cksum();
+            b.append(&h, data).unwrap();
+        }
+        b.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// A temporary folder holding an empty folder `dest`. The temporary folder is returned too, to keep it alive and to
+    /// check that nothing is written next to `dest`.
+    fn temp_dest() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        fs::create_dir(&dest).unwrap();
+        (tmp, dest)
+    }
+
+    /// Every file, folder and link under `dir`, relative to `dir` with `/` separators, sorted.
+    fn paths_under(dir: &Path) -> Vec<String> {
+        let mut paths = Vec::new();
+        for e in walkdir::WalkDir::new(dir).min_depth(1).sort_by_file_name() {
+            let e = e.unwrap();
+            let rel = e.path().strip_prefix(dir).unwrap();
+            paths.push(rel.components().map(|c| c.as_os_str().to_str().unwrap()).collect::<Vec<_>>().join("/"));
+        }
+        paths
+    }
+
+    /// The message of the error in `result`, with the causes behind it.
+    fn error_text(result: &Result<PathBuf>) -> String {
+        format!("{:#}", result.as_ref().unwrap_err())
+    }
+
+    fn extract_item_writes_the_single_file_and_returns_its_path(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::Dir("loudnorm-v0.5.0-x/"),
+                Entry::File("loudnorm-v0.5.0-x/README.md", b"readme", 0o644),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", 0o755),
+            ],
+        );
+        let (_tmp, dest) = temp_dest();
+
+        let path = extract_item(&data, kind, TOP, "loudnorm.exe", ItemKind::File, &dest).unwrap();
+
+        assert_eq!(path, dest.join("loudnorm.exe"));
+        assert_eq!(fs::read(&path).unwrap(), b"new exe");
+        assert_eq!(paths_under(&dest), ["loudnorm.exe"]);
+    }
+
+    /// A `.app` bundle laid out as ditto zips it, next to the README.
+    const APP_BUNDLE: &[Entry] = &[
+        Entry::Dir("loudnorm-v0.5.0-x/"),
+        Entry::File("loudnorm-v0.5.0-x/README.md", b"readme", 0o644),
+        Entry::Dir("loudnorm-v0.5.0-x/loudnorm.app/"),
+        Entry::Dir("loudnorm-v0.5.0-x/loudnorm.app/Contents/"),
+        Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+        Entry::Dir("loudnorm-v0.5.0-x/loudnorm.app/Contents/MacOS/"),
+        Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/MacOS/loudnorm", b"new binary", 0o755),
+    ];
+
+    fn extract_item_writes_the_directory_with_everything_under_it_and_nothing_else(kind: ArchiveKind) {
+        let data = archive(kind, APP_BUNDLE);
+        let (_tmp, dest) = temp_dest();
+
+        let path = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::Dir, &dest).unwrap();
+
+        assert_eq!(path, dest.join("loudnorm.app"));
+        assert_eq!(fs::read(path.join("Contents/MacOS/loudnorm")).unwrap(), b"new binary");
+        assert_eq!(fs::read(path.join("Contents/Info.plist")).unwrap(), b"<plist/>");
+        assert_eq!(
+            paths_under(&dest),
+            [
+                "loudnorm.app",
+                "loudnorm.app/Contents",
+                "loudnorm.app/Contents/Info.plist",
+                "loudnorm.app/Contents/MacOS",
+                "loudnorm.app/Contents/MacOS/loudnorm",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    fn extract_item_makes_files_with_an_executable_bit_0o755_and_the_others_0o644(kind: ArchiveKind) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = archive(
+            kind,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/MacOS/loudnorm", b"new binary", 0o700),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o666),
+            ],
+        );
+        let (_tmp, dest) = temp_dest();
+
+        let path = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::Dir, &dest).unwrap();
+
+        let mode = |p: &str| fs::metadata(path.join(p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode("Contents/MacOS/loudnorm"), 0o755);
+        assert_eq!(mode("Contents/Info.plist"), 0o644);
+    }
+
+    fn extract_item_does_not_take_an_entry_whose_name_only_starts_with_the_item(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.exe.bak", b"old exe", 0o755),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", 0o755),
+            ],
+        );
+        let (_tmp, dest) = temp_dest();
+
+        extract_item(&data, kind, TOP, "loudnorm.exe", ItemKind::File, &dest).unwrap();
+
+        assert_eq!(paths_under(&dest), ["loudnorm.exe"]);
+        assert_eq!(fs::read(dest.join("loudnorm.exe")).unwrap(), b"new exe");
+    }
+
+    fn extract_item_fails_when_the_archive_has_no_item_under_the_top_folder(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::File("loudnorm-v0.4.0-x/loudnorm.exe", b"exe in another folder", 0o755),
+                Entry::File("loudnorm-v0.5.0-x/README.md", b"readme", 0o644),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.exe", ItemKind::File, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("アーカイブに loudnorm-v0.5.0-x/loudnorm.exe がありません"), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    fn extract_item_fails_without_overwriting_when_the_item_is_already_in_dest(kind: ArchiveKind) {
+        let data = archive(kind, &[Entry::File("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", 0o755)]);
+        let (tmp, dest) = temp_dest();
+        fs::write(dest.join("loudnorm.exe"), b"old exe").unwrap();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.exe", ItemKind::File, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("展開先に既にあります: {}", dest.join("loudnorm.exe").display())), "{result:?}");
+        assert_eq!(fs::read(dest.join("loudnorm.exe")).unwrap(), b"old exe");
+        assert_eq!(paths_under(tmp.path()), ["dest", "dest/loudnorm.exe"]);
+    }
+
+    fn extract_item_fails_and_writes_nothing_when_a_path_under_the_item_has_a_parent_dir_part(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/../../evil", b"evil", 0o755),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("アーカイブ内のパスが不正です: loudnorm-v0.5.0-x/loudnorm.app/../../evil"), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    fn extract_item_fails_and_writes_nothing_when_a_path_under_the_item_has_a_current_dir_part(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/./Contents/MacOS/loudnorm", b"new binary", 0o755),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("アーカイブ内のパスが不正です: loudnorm-v0.5.0-x/loudnorm.app/./Contents/MacOS/loudnorm"), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    fn extract_item_fails_and_writes_nothing_when_a_path_under_the_item_has_a_backslash(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/..\\..\\evil", b"evil", 0o755),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("アーカイブ内のパスが不正です: loudnorm-v0.5.0-x/loudnorm.app/..\\..\\evil"), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    fn extract_item_fails_when_the_item_holds_a_symlink(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::Symlink("loudnorm-v0.5.0-x/loudnorm.app/Contents/link", "Info.plist"),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        let reason = match kind {
+            ArchiveKind::Zip => "シンボリックリンクは展開できません: loudnorm-v0.5.0-x/loudnorm.app/Contents/link",
+            ArchiveKind::TarGz => "ファイルでもフォルダでもない項目は展開できません: loudnorm-v0.5.0-x/loudnorm.app/Contents/link",
+        };
+        assert!(error_text(&result).contains(reason), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    fn extract_item_fails_and_writes_nothing_when_a_path_under_the_item_has_an_empty_part(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents//MacOS/loudnorm", b"new binary", 0o755),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            error_text(&result).contains("アーカイブ内のパスが不正です: loudnorm-v0.5.0-x/loudnorm.app/Contents//MacOS/loudnorm"),
+            "{result:?}"
+        );
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    #[cfg(windows)]
+    fn extract_item_fails_and_writes_nothing_when_a_path_under_the_item_has_a_drive_prefix(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/C:evil", b"evil", 0o755),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("アーカイブ内のパスが不正です: loudnorm-v0.5.0-x/loudnorm.app/C:evil"), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    fn extract_item_fails_and_writes_nothing_when_a_file_has_an_entry_below_it(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist/inner", b"inner", 0o644),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            error_text(&result).contains("アーカイブでファイルとフォルダのパスが重なっています: loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist"),
+            "{result:?}"
+        );
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    fn extract_item_fails_and_writes_nothing_when_a_file_and_a_folder_have_the_same_path(kind: ArchiveKind) {
+        let data = archive(
+            kind,
+            &[
+                Entry::Dir("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist/"),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            error_text(&result).contains("アーカイブでファイルとフォルダのパスが重なっています: loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist"),
+            "{result:?}"
+        );
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    #[cfg(unix)]
+    fn extract_item_fails_without_replacing_a_broken_symlink_at_the_item_in_dest(kind: ArchiveKind) {
+        let data = archive(kind, &[Entry::File("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", 0o755)]);
+        let (tmp, dest) = temp_dest();
+        std::os::unix::fs::symlink("nowhere", dest.join("loudnorm.exe")).unwrap();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.exe", ItemKind::File, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("展開先に既にあります: {}", dest.join("loudnorm.exe").display())), "{result:?}");
+        assert_eq!(fs::read_link(dest.join("loudnorm.exe")).unwrap(), Path::new("nowhere"));
+        assert_eq!(paths_under(tmp.path()), ["dest", "dest/loudnorm.exe"]);
+    }
+
+    #[cfg(unix)]
+    fn extract_item_fails_without_taking_it_as_absent_when_dest_is_not_a_folder(kind: ArchiveKind) {
+        let data = archive(kind, &[Entry::File("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", 0o755)]);
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("dest");
+        fs::write(&dest, b"not a folder").unwrap();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.exe", ItemKind::File, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("展開先を確かめられません: {}", dest.join("loudnorm.exe").display())), "{result:?}");
+        assert_eq!(fs::read(&dest).unwrap(), b"not a folder");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    fn extract_item_fails_and_writes_nothing_when_a_folder_is_wanted_but_the_item_is_a_file(kind: ArchiveKind) {
+        let data = archive(kind, &[Entry::File("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", 0o755)]);
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.exe", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("アーカイブの loudnorm-v0.5.0-x/loudnorm.exe はフォルダではありません"), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    fn extract_item_fails_and_writes_nothing_when_a_file_is_wanted_but_the_item_is_a_folder(kind: ArchiveKind) {
+        let data = archive(kind, APP_BUNDLE);
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.app", ItemKind::File, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("アーカイブの loudnorm-v0.5.0-x/loudnorm.app はファイルではありません"), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    /// The name `create_staging_dir` tries as number `n` for `item` in this process.
+    fn staging_name_here(item: &str, n: u32) -> String {
+        staging_name(item, std::process::id(), n)
+    }
+
+    fn extract_item_leaves_a_folder_in_dest_that_has_the_staging_name_alone_and_uses_another_name(kind: ArchiveKind) {
+        let data = archive(kind, &[Entry::File("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", 0o755)]);
+        let (_tmp, dest) = temp_dest();
+        let taken = dest.join(staging_name_here("loudnorm.exe", 0));
+        fs::create_dir(&taken).unwrap();
+        fs::write(taken.join("keep.txt"), b"keep").unwrap();
+
+        let path = extract_item(&data, kind, TOP, "loudnorm.exe", ItemKind::File, &dest).unwrap();
+
+        assert_eq!(path, dest.join("loudnorm.exe"));
+        assert_eq!(fs::read(&path).unwrap(), b"new exe");
+        assert_eq!(fs::read(taken.join("keep.txt")).unwrap(), b"keep");
+        assert_eq!(
+            paths_under(&dest),
+            [staging_name_here("loudnorm.exe", 0), format!("{}/keep.txt", staging_name_here("loudnorm.exe", 0)), "loudnorm.exe".to_owned()]
+        );
+    }
+
+    fn extract_item_fails_and_leaves_dest_as_it_was_when_every_staging_name_is_taken(kind: ArchiveKind) {
+        let data = archive(kind, &[Entry::File("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", 0o755)]);
+        let (_tmp, dest) = temp_dest();
+        let mut before = Vec::new();
+        for n in 0..100 {
+            let taken = dest.join(staging_name_here("loudnorm.exe", n));
+            fs::create_dir(&taken).unwrap();
+            fs::write(taken.join("keep.txt"), n.to_string()).unwrap();
+            before.push(staging_name_here("loudnorm.exe", n));
+            before.push(format!("{}/keep.txt", staging_name_here("loudnorm.exe", n)));
+        }
+        before.sort();
+
+        let result = extract_item(&data, kind, TOP, "loudnorm.exe", ItemKind::File, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("展開用のフォルダを作れません: {}", dest.display())), "{result:?}");
+        assert_eq!(paths_under(&dest), before);
+        assert_eq!(fs::read(dest.join(staging_name_here("loudnorm.exe", 99)).join("keep.txt")).unwrap(), b"99");
+    }
+
+    /// Runs each check above once on a zip and once on a tar.gz, as `on_zip::<check>` and `on_tar_gz::<check>`.
+    macro_rules! on_each_archive_kind {
+        ($($(#[$attr:meta])* $check:ident),* $(,)?) => {
+            mod on_zip {
+                $( $(#[$attr])* #[test] fn $check() { super::$check(super::ArchiveKind::Zip) } )*
+            }
+            mod on_tar_gz {
+                $( $(#[$attr])* #[test] fn $check() { super::$check(super::ArchiveKind::TarGz) } )*
+            }
+        };
+    }
+
+    on_each_archive_kind!(
+        extract_item_writes_the_single_file_and_returns_its_path,
+        extract_item_writes_the_directory_with_everything_under_it_and_nothing_else,
+        #[cfg(unix)]
+        extract_item_makes_files_with_an_executable_bit_0o755_and_the_others_0o644,
+        extract_item_does_not_take_an_entry_whose_name_only_starts_with_the_item,
+        extract_item_fails_when_the_archive_has_no_item_under_the_top_folder,
+        extract_item_fails_without_overwriting_when_the_item_is_already_in_dest,
+        extract_item_fails_and_writes_nothing_when_a_path_under_the_item_has_a_parent_dir_part,
+        extract_item_fails_and_writes_nothing_when_a_path_under_the_item_has_a_current_dir_part,
+        extract_item_fails_and_writes_nothing_when_a_path_under_the_item_has_a_backslash,
+        extract_item_fails_when_the_item_holds_a_symlink,
+        extract_item_fails_and_writes_nothing_when_a_path_under_the_item_has_an_empty_part,
+        #[cfg(windows)]
+        extract_item_fails_and_writes_nothing_when_a_path_under_the_item_has_a_drive_prefix,
+        extract_item_fails_and_writes_nothing_when_a_file_has_an_entry_below_it,
+        extract_item_fails_and_writes_nothing_when_a_file_and_a_folder_have_the_same_path,
+        #[cfg(unix)]
+        extract_item_fails_without_replacing_a_broken_symlink_at_the_item_in_dest,
+        #[cfg(unix)]
+        extract_item_fails_without_taking_it_as_absent_when_dest_is_not_a_folder,
+        extract_item_fails_and_writes_nothing_when_a_folder_is_wanted_but_the_item_is_a_file,
+        extract_item_fails_and_writes_nothing_when_a_file_is_wanted_but_the_item_is_a_folder,
+        extract_item_leaves_a_folder_in_dest_that_has_the_staging_name_alone_and_uses_another_name,
+        extract_item_fails_and_leaves_dest_as_it_was_when_every_staging_name_is_taken,
+    );
+
+    #[test]
+    fn extract_item_fails_when_the_item_holds_a_hard_link_in_a_tar_gz() {
+        let data = archive(
+            ArchiveKind::TarGz,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::HardLink("loudnorm-v0.5.0-x/loudnorm.app/Contents/link", "loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist"),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, ArchiveKind::TarGz, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            error_text(&result).contains("ファイルでもフォルダでもない項目は展開できません: loudnorm-v0.5.0-x/loudnorm.app/Contents/link"),
+            "{result:?}"
+        );
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    /// A zip entry name is held as it is, so unlike a tar header's, it can hold a NUL.
+    #[test]
+    fn extract_item_fails_and_writes_nothing_when_a_zip_path_under_the_item_has_a_nul() {
+        let data = archive(
+            ArchiveKind::Zip,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info\0plist", b"evil", 0o644),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, ArchiveKind::Zip, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            error_text(&result).contains("アーカイブ内のパスが不正です: loudnorm-v0.5.0-x/loudnorm.app/Contents/Info\0plist"),
+            "{result:?}"
+        );
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    /// A tar header ends the name at a NUL, so only a zip can hold one: see the test above.
+    #[test]
+    fn extract_item_fails_and_writes_nothing_when_a_tar_gz_path_under_the_item_is_not_utf8() {
+        let data = archive(
+            ArchiveKind::TarGz,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::NonUtf8File(b"loudnorm-v0.5.0-x/loudnorm.app/Contents/\xff", b"evil"),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, ArchiveKind::TarGz, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            error_text(&result).contains("アーカイブ内のパスが不正です: loudnorm-v0.5.0-x/loudnorm.app/Contents/\u{fffd}"),
+            "{result:?}"
+        );
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    /// A zip writer refuses a path twice, so a tar.gz can be built with one directly but a zip only by renaming an entry
+    /// afterwards: see `extract_item_fails_and_writes_nothing_when_a_zip_has_the_same_file_path_twice`.
+    #[test]
+    fn extract_item_fails_and_writes_nothing_when_a_tar_gz_has_the_same_file_path_twice() {
+        let data = archive(
+            ArchiveKind::TarGz,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<other/>", 0o644),
+            ],
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, ArchiveKind::TarGz, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(
+            error_text(&result).contains("アーカイブに同じパスの項目が複数あります: loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist"),
+            "{result:?}"
+        );
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    /// Writes `to` over every `from` in a zip, in the local and the central headers alike. Both must be the same length.
+    fn with_name_replaced(zip: Vec<u8>, from: &[u8], to: &[u8]) -> Vec<u8> {
+        assert_eq!(from.len(), to.len());
+        let mut zip = zip;
+        let mut replaced = 0;
+        for i in 0..zip.len().saturating_sub(from.len() - 1) {
+            if &zip[i..i + from.len()] == from {
+                zip[i..i + from.len()].copy_from_slice(to);
+                replaced += 1;
+            }
+        }
+        assert_eq!(replaced, 2, "the name should be in one local and one central header");
+        zip
+    }
+
+    #[test]
+    fn extract_item_fails_and_writes_nothing_when_a_zip_has_the_same_file_path_twice() {
+        let data = with_name_replaced(
+            archive(
+                ArchiveKind::Zip,
+                &[
+                    Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644),
+                    Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plisx", b"<other/>", 0o644),
+                ],
+            ),
+            b"Contents/Info.plisx",
+            b"Contents/Info.plist",
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, ArchiveKind::Zip, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("アーカイブに同じパスの項目が複数あります"), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    #[test]
+    fn extract_item_fails_and_writes_nothing_when_a_zip_has_the_same_path_twice_outside_the_item() {
+        let data = with_name_replaced(
+            archive(
+                ArchiveKind::Zip,
+                &[
+                    Entry::File("loudnorm-v0.5.0-x/README.md", b"readme", 0o644),
+                    Entry::File("loudnorm-v0.5.0-x/README.mx", b"other readme", 0o644),
+                    Entry::File("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", 0o755),
+                ],
+            ),
+            b"x/README.mx",
+            b"x/README.md",
+        );
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, ArchiveKind::Zip, TOP, "loudnorm.exe", ItemKind::File, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("アーカイブに同じパスの項目が複数あります"), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+    }
+
+    /// A part of 1000 bytes is over the name limit of every file system, but is an ordinary name to the checks before
+    /// writing. (A tar header holds 100 bytes of name, so only a zip can carry one.)
+    #[test]
+    fn extract_item_removes_what_it_wrote_when_a_write_fails_so_that_it_can_run_again() {
+        let too_long = format!("loudnorm-v0.5.0-x/loudnorm.app/Contents/{}", "a".repeat(1000));
+        let failing = archive(
+            ArchiveKind::Zip,
+            &[Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644), Entry::File(&too_long, b"x", 0o644)],
+        );
+        let good = archive(ArchiveKind::Zip, &[Entry::File("loudnorm-v0.5.0-x/loudnorm.app/Contents/Info.plist", b"<plist/>", 0o644)]);
+        let (tmp, dest) = temp_dest();
+
+        let result = extract_item(&failing, ArchiveKind::Zip, TOP, "loudnorm.app", ItemKind::Dir, &dest);
+
+        assert!(result.is_err(), "{result:?}");
+        let too_long_file = dest.join(staging_name_here("loudnorm.app", 0)).join("loudnorm.app").join("Contents").join("a".repeat(1000));
+        assert!(error_text(&result).contains(&format!("ファイルを書き込めません: {}", too_long_file.display())), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["dest"]);
+        let again = extract_item(&good, ArchiveKind::Zip, TOP, "loudnorm.app", ItemKind::Dir, &dest).unwrap();
+        assert_eq!(fs::read(again.join("Contents/Info.plist")).unwrap(), b"<plist/>");
+    }
+
+    /// Marks the first entry of a zip as encrypted, in its local and its central header, so that opening it asks for a
+    /// password.
+    fn with_first_entry_encrypted(mut zip: Vec<u8>) -> Vec<u8> {
+        zip[6] |= 1;
+        let central = zip.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        zip[central + 8] |= 1;
+        zip
+    }
+
+    #[test]
+    fn extract_item_ignores_a_zip_entry_outside_the_item_even_when_it_cannot_be_opened() {
+        let data = with_first_entry_encrypted(archive(
+            ArchiveKind::Zip,
+            &[
+                Entry::File("loudnorm-v0.5.0-x/README.md", b"readme", 0o644),
+                Entry::File("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", 0o755),
+            ],
+        ));
+        assert!(zip::ZipArchive::new(Cursor::new(&data)).unwrap().by_index(0).is_err(), "the README should not open");
+        let (_tmp, dest) = temp_dest();
+
+        let result = extract_item(&data, ArchiveKind::Zip, TOP, "loudnorm.exe", ItemKind::File, &dest);
+
+        assert_eq!(fs::read(result.unwrap()).unwrap(), b"new exe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_item_makes_zip_files_0o644_when_they_have_no_unix_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 0 is no attributes at all; 0x20 is the DOS archive bit, which is what Windows tools set.
+        for attributes in [0, 0x20] {
+            let data = archive(ArchiveKind::Zip, &[Entry::DosFile("loudnorm-v0.5.0-x/loudnorm.exe", b"new exe", attributes)]);
+            let (_tmp, dest) = temp_dest();
+
+            let path = extract_item(&data, ArchiveKind::Zip, TOP, "loudnorm.exe", ItemKind::File, &dest).unwrap();
+
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "DOS attributes {attributes:#x}");
+        }
+    }
+}

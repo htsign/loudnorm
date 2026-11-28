@@ -6,6 +6,7 @@ mod apply;
 mod core;
 mod ffmpeg;
 mod lossless;
+mod self_update;
 mod settings;
 mod update;
 
