@@ -355,6 +355,25 @@ pub fn resolve_target(os: Os, current_exe: &Path, appimage: Option<&OsStr>, appd
     }
 }
 
+/// What to start to run the app that replaced `target`: the replaced file itself, except on macOS, where it is the
+/// executable inside the `.app` bundle, and on Windows, where it is the exe as the app was started (`target.path` is
+/// resolved to the `\\?\` form, which the new process would take for its own path and show to the user).
+pub fn launch_path(env: &Env, target: &Target) -> PathBuf {
+    match env.os {
+        Os::Windows => env.current_exe_unresolved.to_path_buf(),
+        Os::Linux => target.path.clone(),
+        Os::Mac => target.path.join("Contents").join("MacOS").join(MAC_EXECUTABLE),
+    }
+}
+
+/// `CFBundleExecutable` in `packaging/macos/Info.plist`.
+const MAC_EXECUTABLE: &str = "loudnorm";
+
+/// `text` without the `\\?\` that Windows puts before a path (`\\?\UNC\` becomes `\\`), for showing it to the user.
+pub fn without_verbatim_prefix(text: &str) -> String {
+    text.replace(r"\\?\UNC\", r"\\").replace(r"\\?\", "")
+}
+
 /// The `.app` folder when `exe` is `<name>.app/Contents/MacOS/<exe>`.
 fn app_bundle_of(exe: &Path) -> Option<&Path> {
     let macos = exe.parent()?;
@@ -1619,6 +1638,67 @@ mod tests {
 
         assert!(result.is_err(), "{result:?}");
         assert!(error_text(&result).contains("アプリケーション"), "{result:?}");
+    }
+
+    #[test]
+    fn launch_path_on_windows_is_the_exe_as_the_app_was_started_not_its_verbatim_form() {
+        let unresolved = abs("/Users/u/apps").join("loudnorm.exe");
+        let verbatim = PathBuf::from(r"\\?\C:\Users\u\apps\loudnorm.exe");
+        let temp = abs("/Users/u/systemp");
+        let env = Env { current_exe_unresolved: &unresolved, ..env(Os::Windows, WINDOWS_TRIPLE, &verbatim, &temp) };
+        let target = Target { path: verbatim.clone(), item: "loudnorm.exe", kind: ItemKind::File };
+
+        assert_eq!(launch_path(&env, &target), unresolved);
+    }
+
+    #[test]
+    fn launch_path_on_linux_is_the_replaced_appimage() {
+        let path = abs("/home/u/apps").join("loudnorm.AppImage");
+        let temp = abs("/tmp");
+        // The exe runs from the AppImage's mount, not from the AppImage itself.
+        let mounted_exe = temp.join(".mount_loudnoXXXXXX").join("usr").join("bin").join("loudnorm");
+        let env = env(Os::Linux, LINUX_TRIPLE, &mounted_exe, &temp);
+        let target = Target { path: path.clone(), item: "loudnorm.AppImage", kind: ItemKind::File };
+
+        assert_eq!(launch_path(&env, &target), path);
+    }
+
+    #[test]
+    fn launch_path_on_macos_is_the_executable_inside_the_app_bundle() {
+        let bundle = abs("/Applications").join("loudnorm.app");
+        let exe = exe_in_bundle(&bundle);
+        let temp = abs("/tmp");
+        let env = env(Os::Mac, "aarch64-apple-darwin", &exe, &temp);
+        let target = Target { path: bundle.clone(), item: "loudnorm.app", kind: ItemKind::Dir };
+
+        assert_eq!(launch_path(&env, &target), exe);
+    }
+
+    #[test]
+    fn without_verbatim_prefix_removes_the_prefix_of_a_drive_path() {
+        assert_eq!(without_verbatim_prefix(r"\\?\C:\Users\u\apps\loudnorm.exe"), r"C:\Users\u\apps\loudnorm.exe");
+    }
+
+    #[test]
+    fn without_verbatim_prefix_turns_the_unc_form_into_a_plain_unc_path() {
+        assert_eq!(without_verbatim_prefix(r"\\?\UNC\server\share\loudnorm.exe"), r"\\server\share\loudnorm.exe");
+    }
+
+    #[test]
+    fn without_verbatim_prefix_removes_every_prefix_in_a_message() {
+        let text = r"移動できません: \\?\C:\apps\.loudnorm.exe.old → \\?\UNC\server\share\loudnorm.exe: アクセスが拒否されました";
+
+        assert_eq!(
+            without_verbatim_prefix(text),
+            r"移動できません: C:\apps\.loudnorm.exe.old → \\server\share\loudnorm.exe: アクセスが拒否されました"
+        );
+    }
+
+    #[test]
+    fn without_verbatim_prefix_keeps_text_without_a_prefix() {
+        for text in [r"C:\apps\loudnorm.exe", r"\\server\share\loudnorm.exe", "/home/u/loudnorm.AppImage", "更新できません"] {
+            assert_eq!(without_verbatim_prefix(text), text);
+        }
     }
 
     #[test]
