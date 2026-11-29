@@ -67,16 +67,17 @@ fn exe_dir_with(
 
 fn exe_dir_from(appimage: Option<&OsStr>, appdir: Option<&OsStr>, current_exe: Option<&Path>) -> Option<PathBuf> {
     let exe = current_exe?;
+    appimage_path(appimage, appdir, exe).and_then(Path::parent).or_else(|| exe.parent()).map(Path::to_path_buf)
+}
+
+/// The AppImage file the exe is running from: `appimage` (`APPIMAGE`) when it and `appdir` (`APPDIR`) are absolute paths
+/// and `current_exe` is inside `appdir`; `None` otherwise.
+pub(crate) fn appimage_path<'a>(appimage: Option<&'a OsStr>, appdir: Option<&OsStr>, current_exe: &Path) -> Option<&'a Path> {
     fn absolute(s: Option<&OsStr>) -> Option<&Path> {
         s.map(Path::new).filter(|p| p.is_absolute())
     }
-    if let (Some(image), Some(dir)) = (absolute(appimage), absolute(appdir))
-        && exe.starts_with(dir)
-        && let Some(parent) = image.parent()
-    {
-        return Some(parent.to_path_buf());
-    }
-    exe.parent().map(Path::to_path_buf)
+    let (image, dir) = (absolute(appimage)?, absolute(appdir)?);
+    current_exe.starts_with(dir).then_some(image)
 }
 
 /// Where Homebrew puts its executables: Apple silicon first, then Intel.
