@@ -1,6 +1,7 @@
 //! Replacing the app with a downloaded release: checking the download and taking the app out of the archive.
 
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -312,6 +313,239 @@ fn set_executable_bit(_file: &fs::File, _executable: bool) -> std::io::Result<()
     Ok(())
 }
 
+/// The OS the app was built for, which decides what an update replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Windows,
+    Linux,
+    Mac,
+}
+
+/// What the update replaces, and which item of the release archive replaces it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub path: PathBuf,
+    pub item: &'static str,
+    pub kind: ItemKind,
+}
+
+/// The installed app to replace: on Windows the running exe, on Linux the AppImage it runs from, on macOS the `.app`
+/// bundle holding the running exe. `Err` (with a message for the user) when the app cannot update itself.
+///
+/// `appimage` and `appdir` are the values of `APPIMAGE` and `APPDIR`, used on Linux only. `appdir` is compared with
+/// `current_exe` as given, so a caller that wants to allow an `APPDIR` spelled through a symlink calls again with the
+/// canonicalized `APPDIR` when this fails.
+pub fn resolve_target(os: Os, current_exe: &Path, appimage: Option<&OsStr>, appdir: Option<&OsStr>) -> Result<Target> {
+    match os {
+        Os::Windows => Ok(Target { path: current_exe.to_path_buf(), item: "loudnorm.exe", kind: ItemKind::File }),
+        Os::Linux => {
+            let path = crate::ffmpeg::appimage_path(appimage, appdir, current_exe)
+                .ok_or_else(|| anyhow!("AppImage から起動していないため、自動で更新できません"))?;
+            Ok(Target { path: path.to_path_buf(), item: "loudnorm.AppImage", kind: ItemKind::File })
+        }
+        Os::Mac => {
+            let bundle = app_bundle_of(current_exe).ok_or_else(|| anyhow!("アプリ（.app）の中から起動していないため、自動で更新できません"))?;
+            // A quarantined app run from where it was downloaded is copied to a read-only place by macOS, so replacing it
+            // would change nothing the next start sees.
+            if bundle.components().any(|c| c == Component::Normal(OsStr::new("AppTranslocation"))) {
+                bail!("アプリを「アプリケーション」フォルダなどへ移してから起動し直してください。この場所では自動で更新できません");
+            }
+            Ok(Target { path: bundle.to_path_buf(), item: "loudnorm.app", kind: ItemKind::Dir })
+        }
+    }
+}
+
+/// The `.app` folder when `exe` is `<name>.app/Contents/MacOS/<exe>`.
+fn app_bundle_of(exe: &Path) -> Option<&Path> {
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    let is_named = |path: &Path, name: &str| path.file_name().is_some_and(|n| n == name);
+    (is_named(macos, "MacOS") && is_named(contents, "Contents") && bundle.extension().is_some_and(|e| e == "app")).then_some(bundle)
+}
+
+/// Moves the installed app at `target` aside to `backup_path(target)`, moves `new` into its place, and returns the
+/// backup's path. When the second move fails the backup is moved back, so `target` is left as it was.
+///
+/// A backup left by an earlier update is removed first. If it cannot be removed (on Windows an exe that is still running
+/// cannot be), it is moved to another name next to `target`, `.<name>.old-<pid>-<n>`, which `remove_backup` removes later;
+/// if that fails too, this fails and `target` is untouched.
+///
+/// `new` must be on the same file system as `target`: extract it into a new folder inside `target`'s folder, not into that
+/// folder itself, where the item's name is usually `target`'s and `extract_item` would fail on it already being there.
+/// `target` must exist.
+pub fn swap_into_place(new: &Path, target: &Path) -> Result<PathBuf> {
+    swap_into_place_with(new, target, remove_path, rename_with_retry)
+}
+
+/// `swap_into_place` with the ways a path is removed and renamed given, so that a failure of either can be made to happen.
+fn swap_into_place_with(
+    new: &Path,
+    target: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<PathBuf> {
+    let backup = backup_path(target);
+    free_backup_name(target, &backup, remove, &rename)?;
+    rename(target, &backup).with_context(|| format!("今の版を退避できません: {}", target.display()))?;
+    if let Err(e) = rename(new, target) {
+        let message = format!("新しい版を置けません: {}", target.display());
+        if let Err(restore) = rename(&backup, target) {
+            bail!("{message}: {e}。さらに元の版も戻せません（{} にあります）: {restore}", backup.display());
+        }
+        return Err(e).context(message);
+    }
+    Ok(backup)
+}
+
+/// `fs::rename`. On Windows it is tried again, up to a few times, when it fails because another process (a virus scanner,
+/// say) has the file open for a moment right after it was written. Elsewhere it is tried once.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    if cfg!(windows) { retry_rename(from, to, |from, to| fs::rename(from, to), std::thread::sleep) } else { fs::rename(from, to) }
+}
+
+/// Renames with `rename`, trying again after `sleep`ing 250 ms when it fails with `PermissionDenied` or with the Windows
+/// error "sharing violation" (32), up to 5 tries in all. The last error is returned when the tries run out, and any other
+/// error at once. `rename` and `sleep` are given so that the tries can be made without a file being held open or any
+/// time passing.
+fn retry_rename(
+    from: &Path,
+    to: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    sleep: impl Fn(std::time::Duration),
+) -> std::io::Result<()> {
+    const ATTEMPTS: u32 = 5;
+    const INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    let mut attempt = 1;
+    loop {
+        match rename(from, to) {
+            Err(e) if attempt < ATTEMPTS && (e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(ERROR_SHARING_VIOLATION)) => {
+                attempt += 1;
+                sleep(INTERVAL);
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Where the replaced app is kept until the next start: a name next to `target` that starts with `.` and ends with
+/// `.old` (for example `.loudnorm.exe.old`).
+pub fn backup_path(target: &Path) -> PathBuf {
+    target.with_file_name(backup_name(target))
+}
+
+/// The file name of `backup_path(target)`.
+fn backup_name(target: &Path) -> OsString {
+    let mut name = OsString::from(".");
+    name.push(target.file_name().unwrap_or_default());
+    name.push(".old");
+    name
+}
+
+/// How many names `free_backup_name` tries for an earlier backup that cannot be removed.
+const BACKUP_ALIAS_TRIES: u32 = 100;
+
+/// Where an earlier backup that cannot be removed is moved to as try number `n` in the process `pid`.
+fn backup_alias_path(target: &Path, pid: u32, n: u32) -> PathBuf {
+    let mut name = backup_name(target);
+    name.push(format!("-{pid}-{n}"));
+    target.with_file_name(name)
+}
+
+/// Makes `backup`, which is `backup_path(target)`, free to use: removes what an earlier update left there, or, when that
+/// cannot be removed, moves it to a name from `backup_alias_path` that nothing is at.
+fn free_backup_name(
+    target: &Path,
+    backup: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+    rename: &impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    match fs::symlink_metadata(backup) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("前の版の退避先を確かめられません: {}", backup.display())),
+    }
+    let not_removed = match remove(backup) {
+        Ok(()) => return Ok(()),
+        // Someone else removed it between the look above and this: it is free all the same.
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => e,
+    };
+    let message = || format!("前の版の退避先を消せず、別の名前にも移せません: {}（消せなかった理由: {not_removed}）", backup.display());
+    let pid = std::process::id();
+    for n in 0..BACKUP_ALIAS_TRIES {
+        let alias = backup_alias_path(target, pid, n);
+        match fs::symlink_metadata(&alias) {
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(message),
+        }
+        return rename(backup, &alias).with_context(message);
+    }
+    bail!(message())
+}
+
+/// Removes the backups left by earlier updates (files or folders): `backup_path(target)` and the names that
+/// `swap_into_place` moves one to when it cannot remove it (`backup_alias_path`; no other name is touched). One that
+/// cannot be removed does not stop the others from being removed; the failures are reported together at the end. Does
+/// nothing when there are none.
+pub fn remove_backup(target: &Path) -> Result<()> {
+    remove_backup_with(target, remove_path)
+}
+
+fn remove_backup_with(target: &Path, remove: impl Fn(&Path) -> std::io::Result<()>) -> Result<()> {
+    let dir = match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = backup_name(target);
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("前の版の退避先を探せません: {}", dir.display())),
+    };
+    let mut failures = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                failures.push(format!("前の版の退避先を探せません: {}: {e}", dir.display()));
+                continue;
+            }
+        };
+        let file_name = entry.file_name();
+        if !is_backup_name(&file_name, &name) {
+            continue;
+        }
+        let path = entry.path();
+        if let Err(e) = remove(&path) {
+            failures.push(format!("前の版の退避先を消せません: {}: {e}", path.display()));
+        }
+    }
+    if failures.is_empty() { Ok(()) } else { Err(anyhow!(failures.join("\n"))) }
+}
+
+/// Whether `file_name` is a backup of the app whose `backup_name` is `name`: that name itself, or that name followed by
+/// `-<pid>-<n>` as `backup_alias_path` makes it, with both `<pid>` and `<n>` numbers.
+fn is_backup_name(file_name: &OsStr, name: &OsStr) -> bool {
+    if file_name == name {
+        return true;
+    }
+    let is_number = |digits: &[u8]| !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
+    let Some(suffix) = file_name.as_encoded_bytes().strip_prefix(name.as_encoded_bytes()).and_then(|rest| rest.strip_prefix(b"-")) else {
+        return false;
+    };
+    let mut numbers = suffix.split(|&b| b == b'-');
+    matches!((numbers.next(), numbers.next(), numbers.next()), (Some(pid), Some(n), None) if is_number(pid) && is_number(n))
+}
+
+/// Removes a file, a link (not what it points to) or a folder with everything in it.
+fn remove_path(path: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(path)?.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,7 +722,7 @@ mod tests {
     }
 
     /// The message of the error in `result`, with the causes behind it.
-    fn error_text(result: &Result<PathBuf>) -> String {
+    fn error_text<T: std::fmt::Debug>(result: &Result<T>) -> String {
         format!("{:#}", result.as_ref().unwrap_err())
     }
 
@@ -1103,5 +1337,557 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o644, "DOS attributes {attributes:#x}");
         }
+    }
+
+    /// An absolute path written in Unix form; on Windows it gets a drive so that it stays absolute.
+    fn abs(unix: &str) -> PathBuf {
+        if cfg!(windows) { PathBuf::from(format!("C:{unix}")) } else { PathBuf::from(unix) }
+    }
+
+    /// The executable inside a `.app` bundle.
+    fn exe_in_bundle(bundle: &Path) -> PathBuf {
+        bundle.join("Contents").join("MacOS").join("loudnorm")
+    }
+
+    #[test]
+    fn resolve_target_on_windows_is_the_running_exe_replaced_by_loudnorm_exe() {
+        let exe = abs("/Users/u/apps").join("loudnorm.exe");
+
+        let target = resolve_target(Os::Windows, &exe, None, None).unwrap();
+
+        assert_eq!(target, Target { path: exe, item: "loudnorm.exe", kind: ItemKind::File });
+    }
+
+    #[test]
+    fn resolve_target_on_windows_keeps_the_name_of_an_exe_not_called_loudnorm_exe() {
+        let exe = abs("/Users/u/apps").join("loudnorm-v0.5.0.exe");
+
+        let target = resolve_target(Os::Windows, &exe, None, None).unwrap();
+
+        assert_eq!(target, Target { path: exe, item: "loudnorm.exe", kind: ItemKind::File });
+    }
+
+    #[test]
+    fn resolve_target_on_linux_is_the_appimage_when_the_exe_runs_inside_appdir() {
+        let appimage = abs("/home/u/apps").join("loudnorm.AppImage");
+        let appdir = abs("/tmp").join(".mount_abc");
+        let exe = appdir.join("usr").join("bin").join("loudnorm");
+
+        let target = resolve_target(Os::Linux, &exe, Some(appimage.as_os_str()), Some(appdir.as_os_str())).unwrap();
+
+        assert_eq!(target, Target { path: appimage, item: "loudnorm.AppImage", kind: ItemKind::File });
+    }
+
+    #[test]
+    fn resolve_target_on_linux_fails_with_a_message_on_appimage_when_not_run_from_an_appimage() {
+        let appimage = abs("/home/u/apps").join("loudnorm.AppImage");
+        let appdir = abs("/tmp").join(".mount_abc");
+        let exe_in_appdir = appdir.join("usr").join("bin").join("loudnorm");
+        let exe_elsewhere = abs("/opt/loudnorm").join("loudnorm");
+        let exe_in_sibling = abs("/tmp").join(".mount_abcdef").join("usr").join("bin").join("loudnorm");
+        // Relative like the APPDIR it is under, so that only APPDIR being relative tells it apart.
+        let exe_in_relative_appdir = Path::new("squashfs-root").join("usr").join("bin").join("loudnorm");
+        let cases: [(&str, Option<&OsStr>, Option<&OsStr>, &Path); 8] = [
+            ("no APPIMAGE", None, Some(appdir.as_os_str()), &exe_in_appdir),
+            ("empty APPIMAGE", Some(OsStr::new("")), Some(appdir.as_os_str()), &exe_in_appdir),
+            ("relative APPIMAGE", Some(OsStr::new("loudnorm.AppImage")), Some(appdir.as_os_str()), &exe_in_appdir),
+            ("no APPDIR", Some(appimage.as_os_str()), None, &exe_in_appdir),
+            ("empty APPDIR", Some(appimage.as_os_str()), Some(OsStr::new("")), &exe_in_appdir),
+            ("relative APPDIR", Some(appimage.as_os_str()), Some(OsStr::new("squashfs-root")), &exe_in_relative_appdir),
+            ("exe outside APPDIR", Some(appimage.as_os_str()), Some(appdir.as_os_str()), &exe_elsewhere),
+            ("exe in a sibling whose name starts with APPDIR", Some(appimage.as_os_str()), Some(appdir.as_os_str()), &exe_in_sibling),
+        ];
+
+        for (case, appimage, appdir, exe) in cases {
+            let result = resolve_target(Os::Linux, exe, appimage, appdir);
+
+            assert!(result.is_err(), "{case}: {result:?}");
+            assert!(error_text(&result).contains("AppImage"), "{case}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_target_on_macos_is_the_app_bundle_holding_the_exe() {
+        let bundle = abs("/Applications").join("loudnorm.app");
+
+        let target = resolve_target(Os::Mac, &exe_in_bundle(&bundle), None, None).unwrap();
+
+        assert_eq!(target, Target { path: bundle, item: "loudnorm.app", kind: ItemKind::Dir });
+    }
+
+    #[test]
+    fn resolve_target_on_macos_keeps_the_name_of_a_bundle_not_called_loudnorm_app() {
+        let bundle = abs("/Users/u/Applications").join("loudnorm 2.app");
+
+        let target = resolve_target(Os::Mac, &exe_in_bundle(&bundle), None, None).unwrap();
+
+        assert_eq!(target, Target { path: bundle, item: "loudnorm.app", kind: ItemKind::Dir });
+    }
+
+    #[test]
+    fn resolve_target_on_macos_fails_when_the_exe_is_not_in_contents_macos_of_an_app_bundle() {
+        let cases = [
+            ("outside any bundle", abs("/usr/local/bin").join("loudnorm")),
+            ("in Contents/Resources", abs("/Applications/loudnorm.app/Contents/Resources").join("loudnorm")),
+            ("directly in the bundle", abs("/Applications/loudnorm.app").join("loudnorm")),
+            ("in MacOS without Contents", abs("/Applications/loudnorm.app/MacOS").join("loudnorm")),
+            ("in a folder not named .app", exe_in_bundle(&abs("/Applications").join("loudnorm"))),
+        ];
+
+        for (case, exe) in cases {
+            let result = resolve_target(Os::Mac, &exe, None, None);
+
+            assert!(result.is_err(), "{case}: {result:?}");
+            assert!(error_text(&result).contains(".app"), "{case}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_target_on_macos_fails_with_a_message_on_moving_the_app_when_it_runs_translocated() {
+        let bundle = abs("/private/var/folders/ab/xyz/T/AppTranslocation/0123-ABCD/d").join("loudnorm.app");
+
+        let result = resolve_target(Os::Mac, &exe_in_bundle(&bundle), None, None);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("アプリケーション"), "{result:?}");
+    }
+
+    #[test]
+    fn backup_path_is_the_target_name_between_a_dot_and_old_in_the_same_folder() {
+        let dir = abs("/Users/u/apps");
+        for (name, backup) in [
+            ("loudnorm.exe", ".loudnorm.exe.old"),
+            ("loudnorm.AppImage", ".loudnorm.AppImage.old"),
+            ("loudnorm.app", ".loudnorm.app.old"),
+        ] {
+            let path = backup_path(&dir.join(name));
+
+            assert_eq!(path, dir.join(backup), "{name}");
+        }
+    }
+
+    /// A folder `new` holding a new `loudnorm.exe`, next to an installed `loudnorm.exe`.
+    fn installed_exe_and_new_exe(tmp: &Path) -> (PathBuf, PathBuf) {
+        let target = tmp.join("loudnorm.exe");
+        fs::write(&target, b"old exe").unwrap();
+        fs::create_dir(tmp.join("new")).unwrap();
+        let new = tmp.join("new").join("loudnorm.exe");
+        fs::write(&new, b"new exe").unwrap();
+        (target, new)
+    }
+
+    #[test]
+    fn swap_into_place_puts_the_new_file_at_target_and_the_old_one_at_the_returned_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+
+        let backup = swap_into_place(&new, &target).unwrap();
+
+        assert_eq!(backup, tmp.path().join(".loudnorm.exe.old"));
+        assert_eq!(fs::read(&target).unwrap(), b"new exe");
+        assert_eq!(fs::read(&backup).unwrap(), b"old exe");
+        assert_eq!(paths_under(tmp.path()), [".loudnorm.exe.old", "loudnorm.exe", "new"]);
+    }
+
+    #[test]
+    fn swap_into_place_puts_the_new_folder_at_target_and_the_old_one_at_the_returned_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("loudnorm.app");
+        fs::create_dir_all(exe_in_bundle(&target).parent().unwrap()).unwrap();
+        fs::write(exe_in_bundle(&target), b"old binary").unwrap();
+        let new = tmp.path().join("new").join("loudnorm.app");
+        fs::create_dir_all(exe_in_bundle(&new).parent().unwrap()).unwrap();
+        fs::write(exe_in_bundle(&new), b"new binary").unwrap();
+
+        let backup = swap_into_place(&new, &target).unwrap();
+
+        assert_eq!(backup, tmp.path().join(".loudnorm.app.old"));
+        assert_eq!(fs::read(exe_in_bundle(&target)).unwrap(), b"new binary");
+        assert_eq!(fs::read(exe_in_bundle(&backup)).unwrap(), b"old binary");
+        assert_eq!(paths_under(&tmp.path().join("new")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn swap_into_place_replaces_a_backup_folder_left_by_an_earlier_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("loudnorm.app");
+        fs::create_dir_all(exe_in_bundle(&target).parent().unwrap()).unwrap();
+        fs::write(exe_in_bundle(&target), b"old binary").unwrap();
+        let earlier = tmp.path().join(".loudnorm.app.old");
+        fs::create_dir_all(exe_in_bundle(&earlier).parent().unwrap()).unwrap();
+        fs::write(exe_in_bundle(&earlier), b"older binary").unwrap();
+        fs::write(earlier.join("stale.txt"), b"stale").unwrap();
+        let new = tmp.path().join("new").join("loudnorm.app");
+        fs::create_dir_all(exe_in_bundle(&new).parent().unwrap()).unwrap();
+        fs::write(exe_in_bundle(&new), b"new binary").unwrap();
+
+        let backup = swap_into_place(&new, &target).unwrap();
+
+        assert_eq!(backup, earlier);
+        assert_eq!(fs::read(exe_in_bundle(&target)).unwrap(), b"new binary");
+        assert_eq!(
+            paths_under(&backup),
+            ["Contents", "Contents/MacOS", "Contents/MacOS/loudnorm"],
+            "the earlier backup should be gone, stale.txt included"
+        );
+        assert_eq!(fs::read(exe_in_bundle(&backup)).unwrap(), b"old binary");
+    }
+
+    #[test]
+    fn swap_into_place_fails_and_leaves_target_as_it_was_when_new_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("loudnorm.exe");
+        fs::write(&target, b"old exe").unwrap();
+        let new = tmp.path().join("missing").join("loudnorm.exe");
+
+        let result = swap_into_place(&new, &target);
+
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"old exe");
+        assert_eq!(paths_under(tmp.path()), ["loudnorm.exe"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swap_into_place_keeps_the_executable_mode_of_the_new_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("loudnorm.AppImage");
+        fs::write(&target, b"old image").unwrap();
+        fs::create_dir(tmp.path().join("new")).unwrap();
+        let new = tmp.path().join("new").join("loudnorm.AppImage");
+        fs::write(&new, b"new image").unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(0o755)).unwrap();
+
+        swap_into_place(&new, &target).unwrap();
+
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn remove_backup_removes_a_backup_file_and_leaves_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("loudnorm.exe");
+        fs::write(&target, b"new exe").unwrap();
+        fs::write(tmp.path().join(".loudnorm.exe.old"), b"old exe").unwrap();
+
+        remove_backup(&target).unwrap();
+
+        assert_eq!(paths_under(tmp.path()), ["loudnorm.exe"]);
+    }
+
+    #[test]
+    fn remove_backup_removes_a_backup_folder_with_everything_in_it_and_leaves_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("loudnorm.app");
+        fs::create_dir(&target).unwrap();
+        let backup = tmp.path().join(".loudnorm.app.old");
+        fs::create_dir_all(exe_in_bundle(&backup).parent().unwrap()).unwrap();
+        fs::write(exe_in_bundle(&backup), b"old binary").unwrap();
+
+        remove_backup(&target).unwrap();
+
+        assert_eq!(paths_under(tmp.path()), ["loudnorm.app"]);
+    }
+
+    #[test]
+    fn remove_backup_succeeds_and_changes_nothing_when_there_is_no_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("loudnorm.exe");
+        fs::write(&target, b"new exe").unwrap();
+
+        let result = remove_backup(&target);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), ["loudnorm.exe"]);
+    }
+
+    #[test]
+    fn remove_backup_succeeds_and_changes_nothing_when_the_folder_of_target_does_not_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("missing").join("loudnorm.exe");
+
+        let result = remove_backup(&target);
+
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[test]
+    fn remove_backup_also_removes_backups_under_other_names_and_leaves_names_that_only_look_alike() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("loudnorm.exe");
+        fs::write(&target, b"new exe").unwrap();
+        fs::write(tmp.path().join(".loudnorm.exe.old"), b"old exe").unwrap();
+        fs::write(tmp.path().join(".loudnorm.exe.old-123-0"), b"older exe").unwrap();
+        fs::create_dir(tmp.path().join(".loudnorm.exe.old-123-1")).unwrap();
+        fs::write(tmp.path().join(".loudnorm.exe.old-123-1").join("inner"), b"inner").unwrap();
+        fs::write(tmp.path().join(".loudnorm.exe.older"), b"not a backup").unwrap();
+        fs::write(tmp.path().join(".loudnorm.exe.old-notes"), b"not a backup either").unwrap();
+        fs::write(tmp.path().join(".loudnorm.exe.old-123"), b"not a backup, no second number").unwrap();
+        fs::write(tmp.path().join(".loudnorm.exe.old-12-ab"), b"not a backup, second part not a number").unwrap();
+        fs::write(tmp.path().join(".other.exe.old"), b"another app's backup").unwrap();
+
+        remove_backup(&target).unwrap();
+
+        assert_eq!(
+            paths_under(tmp.path()),
+            [".loudnorm.exe.old-12-ab", ".loudnorm.exe.old-123", ".loudnorm.exe.old-notes", ".loudnorm.exe.older", ".other.exe.old", "loudnorm.exe"]
+        );
+    }
+
+    /// A remove that fails for `stuck`, as it does on Windows for the exe of a process still running, and works as usual for
+    /// any other path.
+    fn failing_to_remove(stuck: PathBuf) -> impl Fn(&Path) -> std::io::Result<()> {
+        move |path| if path == stuck { Err(std::io::Error::new(ErrorKind::PermissionDenied, "in use")) } else { remove_path(path) }
+    }
+
+    #[test]
+    fn remove_backup_removes_the_others_and_then_fails_when_one_cannot_be_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("loudnorm.exe");
+        fs::write(&target, b"new exe").unwrap();
+        let stuck = tmp.path().join(".loudnorm.exe.old");
+        fs::write(&stuck, b"old exe").unwrap();
+        fs::write(tmp.path().join(".loudnorm.exe.old-123-0"), b"older exe").unwrap();
+
+        let result = remove_backup_with(&target, failing_to_remove(stuck.clone()));
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("前の版の退避先を消せません: {}", stuck.display())), "{result:?}");
+        assert_eq!(paths_under(tmp.path()), [".loudnorm.exe.old", "loudnorm.exe"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_backup_removes_only_the_link_when_the_backup_is_a_link_to_a_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("loudnorm.exe");
+        fs::write(&target, b"new exe").unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, tmp.path().join(".loudnorm.exe.old")).unwrap();
+
+        remove_backup(&target).unwrap();
+
+        assert_eq!(paths_under(tmp.path()), ["loudnorm.exe", "outside", "outside/keep.txt"]);
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn swap_into_place_fails_and_leaves_new_as_it_was_when_target_is_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir(tmp.path().join("new")).unwrap();
+        let new = tmp.path().join("new").join("loudnorm.exe");
+        fs::write(&new, b"new exe").unwrap();
+        let target = tmp.path().join("loudnorm.exe");
+
+        let result = swap_into_place(&new, &target);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("今の版を退避できません: {}", target.display())), "{result:?}");
+        assert_eq!(fs::read(&new).unwrap(), b"new exe");
+        assert_eq!(paths_under(tmp.path()), ["new", "new/loudnorm.exe"]);
+    }
+
+    #[test]
+    fn swap_into_place_works_when_a_backup_under_another_name_is_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+        fs::write(tmp.path().join(".loudnorm.exe.old-123-0"), b"older exe").unwrap();
+
+        let backup = swap_into_place(&new, &target).unwrap();
+
+        assert_eq!(backup, tmp.path().join(".loudnorm.exe.old"));
+        assert_eq!(fs::read(&target).unwrap(), b"new exe");
+        assert_eq!(fs::read(&backup).unwrap(), b"old exe");
+    }
+
+    #[test]
+    fn swap_into_place_moves_an_earlier_backup_it_cannot_remove_to_another_name_and_goes_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+        let earlier = tmp.path().join(".loudnorm.exe.old");
+        fs::write(&earlier, b"earlier exe").unwrap();
+
+        let backup = swap_into_place_with(&new, &target, failing_to_remove(earlier.clone()), rename_with_retry).unwrap();
+
+        let moved_to = format!(".loudnorm.exe.old-{}-0", std::process::id());
+        assert_eq!(backup, earlier);
+        assert_eq!(fs::read(&target).unwrap(), b"new exe");
+        assert_eq!(fs::read(&backup).unwrap(), b"old exe");
+        assert_eq!(fs::read(tmp.path().join(&moved_to)).unwrap(), b"earlier exe");
+        assert_eq!(paths_under(tmp.path()), [".loudnorm.exe.old".to_owned(), moved_to, "loudnorm.exe".to_owned(), "new".to_owned()]);
+    }
+
+    #[test]
+    fn swap_into_place_moves_an_earlier_backup_it_cannot_remove_to_a_name_not_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+        let earlier = tmp.path().join(".loudnorm.exe.old");
+        fs::write(&earlier, b"earlier exe").unwrap();
+        let taken = tmp.path().join(format!(".loudnorm.exe.old-{}-0", std::process::id()));
+        fs::write(&taken, b"taken").unwrap();
+
+        swap_into_place_with(&new, &target, failing_to_remove(earlier.clone()), rename_with_retry).unwrap();
+
+        assert_eq!(fs::read(&taken).unwrap(), b"taken");
+        let moved_to = tmp.path().join(format!(".loudnorm.exe.old-{}-1", std::process::id()));
+        assert_eq!(fs::read(&moved_to).unwrap(), b"earlier exe");
+    }
+
+    #[test]
+    fn swap_into_place_fails_and_leaves_target_as_it_was_when_an_earlier_backup_cannot_be_removed_or_moved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+        let earlier = tmp.path().join(".loudnorm.exe.old");
+        fs::write(&earlier, b"earlier exe").unwrap();
+        for n in 0..BACKUP_ALIAS_TRIES {
+            fs::write(tmp.path().join(format!(".loudnorm.exe.old-{}-{n}", std::process::id())), b"taken").unwrap();
+        }
+
+        let result = swap_into_place_with(&new, &target, failing_to_remove(earlier.clone()), rename_with_retry);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("前の版の退避先を消せず、別の名前にも移せません: {}", earlier.display())), "{result:?}");
+        assert!(error_text(&result).contains("in use"), "the reason the earlier backup could not be removed is missing: {result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"old exe");
+        assert_eq!(fs::read(&earlier).unwrap(), b"earlier exe");
+        assert_eq!(fs::read(&new).unwrap(), b"new exe");
+    }
+
+    /// A rename that fails for each path in `stuck` as the path to move from, and works as usual for any other.
+    fn failing_to_rename(stuck: Vec<PathBuf>) -> impl Fn(&Path, &Path) -> std::io::Result<()> {
+        move |from, to| {
+            if stuck.iter().any(|path| path == from) { Err(std::io::Error::new(ErrorKind::PermissionDenied, "cannot be moved")) } else { fs::rename(from, to) }
+        }
+    }
+
+    #[test]
+    fn swap_into_place_reports_why_an_earlier_backup_could_not_be_removed_when_it_cannot_be_moved_either() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+        let earlier = tmp.path().join(".loudnorm.exe.old");
+        fs::write(&earlier, b"earlier exe").unwrap();
+
+        let result = swap_into_place_with(&new, &target, failing_to_remove(earlier.clone()), failing_to_rename(vec![earlier.clone()]));
+
+        assert!(result.is_err(), "{result:?}");
+        let text = error_text(&result);
+        assert!(text.contains(&format!("前の版の退避先を消せず、別の名前にも移せません: {}", earlier.display())), "{result:?}");
+        assert!(text.contains("in use"), "the reason the earlier backup could not be removed is missing: {result:?}");
+        assert!(text.contains("cannot be moved"), "the reason the earlier backup could not be moved is missing: {result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"old exe");
+        assert_eq!(fs::read(&earlier).unwrap(), b"earlier exe");
+    }
+
+    #[test]
+    fn swap_into_place_goes_on_when_an_earlier_backup_is_gone_by_the_time_it_is_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+        fs::write(tmp.path().join(".loudnorm.exe.old"), b"earlier exe").unwrap();
+        let removed_by_someone_else = |path: &Path| {
+            remove_path(path)?;
+            Err(std::io::Error::from(ErrorKind::NotFound))
+        };
+
+        let result = swap_into_place_with(&new, &target, removed_by_someone_else, rename_with_retry);
+
+        assert_eq!(result.as_ref().ok(), Some(&tmp.path().join(".loudnorm.exe.old")), "{result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"new exe");
+        assert_eq!(fs::read(tmp.path().join(".loudnorm.exe.old")).unwrap(), b"old exe");
+        assert_eq!(paths_under(tmp.path()), [".loudnorm.exe.old", "loudnorm.exe", "new"]);
+    }
+
+    #[test]
+    fn swap_into_place_names_where_the_old_version_is_when_it_can_neither_put_the_new_one_in_place_nor_move_the_old_one_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+        let backup = backup_path(&target);
+
+        let result = swap_into_place_with(&new, &target, remove_path, failing_to_rename(vec![new.clone(), backup.clone()]));
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("新しい版を置けません: {}", target.display())), "{result:?}");
+        assert!(error_text(&result).contains(&backup.display().to_string()), "the old version's place is missing: {result:?}");
+        assert_eq!(fs::read(&backup).unwrap(), b"old exe");
+        assert_eq!(fs::read(&new).unwrap(), b"new exe");
+        assert_eq!(paths_under(tmp.path()), [".loudnorm.exe.old", "new", "new/loudnorm.exe"]);
+    }
+
+    #[test]
+    fn swap_into_place_fails_and_puts_the_old_version_back_when_the_new_one_cannot_be_put_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+
+        let result = swap_into_place_with(&new, &target, remove_path, failing_to_rename(vec![new.clone()]));
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("新しい版を置けません: {}", target.display())), "{result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"old exe");
+        assert_eq!(fs::read(&new).unwrap(), b"new exe");
+        assert_eq!(paths_under(tmp.path()), ["loudnorm.exe", "new", "new/loudnorm.exe"]);
+    }
+
+    /// Runs `retry_rename` with a rename that fails with `error(n)` on try number `n` for `failures` tries and works after
+    /// that. Returns what it returned, how many times it renamed, and the waits it made.
+    fn retry_after_failures(failures: u32, error: impl Fn(u32) -> std::io::Error) -> (std::io::Result<()>, u32, Vec<std::time::Duration>) {
+        let tries = std::cell::Cell::new(0);
+        let waits = std::cell::RefCell::new(Vec::new());
+        let rename = |_: &Path, _: &Path| {
+            tries.set(tries.get() + 1);
+            if tries.get() <= failures { Err(error(tries.get())) } else { Ok(()) }
+        };
+
+        let result = retry_rename(Path::new("from"), Path::new("to"), rename, |wait| waits.borrow_mut().push(wait));
+
+        (result, tries.get(), waits.into_inner())
+    }
+
+    fn permission_denied(n: u32) -> std::io::Error {
+        std::io::Error::new(ErrorKind::PermissionDenied, format!("try {n}"))
+    }
+
+    #[test]
+    fn retry_rename_succeeds_after_permission_denied_fewer_than_five_times_waiting_250ms_between_tries() {
+        for failures in 0..=4 {
+            let (result, tries, waits) = retry_after_failures(failures, permission_denied);
+
+            assert!(result.is_ok(), "{failures} failures: {result:?}");
+            assert_eq!(tries, failures + 1, "{failures} failures");
+            assert_eq!(waits, vec![std::time::Duration::from_millis(250); failures as usize], "{failures} failures");
+        }
+    }
+
+    #[test]
+    fn retry_rename_tries_again_after_a_sharing_violation() {
+        let sharing_violation = |_| std::io::Error::from_raw_os_error(32);
+
+        let (result, tries, waits) = retry_after_failures(2, sharing_violation);
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(tries, 3);
+        assert_eq!(waits, vec![std::time::Duration::from_millis(250); 2]);
+    }
+
+    #[test]
+    fn retry_rename_gives_up_with_the_last_error_after_five_tries() {
+        let (result, tries, waits) = retry_after_failures(5, permission_denied);
+
+        assert_eq!(result.unwrap_err().to_string(), "try 5");
+        assert_eq!(tries, 5);
+        assert_eq!(waits, vec![std::time::Duration::from_millis(250); 4]);
+    }
+
+    #[test]
+    fn retry_rename_fails_at_once_when_the_error_is_not_one_that_goes_away() {
+        let not_found = |_| std::io::Error::from(ErrorKind::NotFound);
+
+        let (result, tries, waits) = retry_after_failures(1, not_found);
+
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
+        assert_eq!(tries, 1);
+        assert_eq!(waits, Vec::<std::time::Duration>::new());
     }
 }
