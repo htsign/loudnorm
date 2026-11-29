@@ -441,6 +441,9 @@ impl App {
         if app.check_updates {
             app.start_update_check(&cc.egui_ctx);
         }
+        // Done only once the window is up, so that the old version is still there when this one fails to start. It runs on a
+        // thread of its own, because reading a folder on a network drive can take a while.
+        std::thread::spawn(crate::self_update::remove_previous_backup);
         app
     }
 

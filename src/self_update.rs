@@ -245,7 +245,7 @@ fn install(found: &[Found], item: &str, dest: &Path, target: &Path) -> Result<()
     // appears there (Unix only). That is accepted: whoever can write into `dest` can rewrite the app itself, so the
     // window gives them nothing more.
     ensure_absent(target)?;
-    fs::rename(&written, target).with_context(|| format!("展開したものを移せません: {}", target.display()))
+    rename_with_retry(&written, target).with_context(|| format!("展開したものを移せません: {}", target.display()))
 }
 
 /// A folder made for writing into, removed with everything in it when dropped.
@@ -387,7 +387,7 @@ fn swap_into_place_with(
 ) -> Result<PathBuf> {
     let backup = backup_path(target);
     free_backup_name(target, &backup, remove, &rename)?;
-    rename(target, &backup).with_context(|| format!("今の版を退避できません: {}", target.display()))?;
+    rename(target, &backup).with_context(|| format!("今の版を退避できません: {}", target.display())).map_err(with_write_hint)?;
     if let Err(e) = rename(new, target) {
         let message = format!("新しい版を置けません: {}", target.display());
         if let Err(restore) = rename(&backup, target) {
@@ -396,6 +396,16 @@ fn swap_into_place_with(
         return Err(e).context(message);
     }
     Ok(backup)
+}
+
+/// Puts a way out in front of `error` when it comes from `PermissionDenied`: the folder the app is in cannot be written to
+/// (for example `Program Files` on Windows), and the app cannot replace itself there.
+fn with_write_hint(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::PermissionDenied) {
+        error.context("アプリのあるフォルダに書き込めません。書き込める場所に置いてから更新してください")
+    } else {
+        error
+    }
 }
 
 /// `fs::rename`. On Windows it is tried again, up to a few times, when it fails because another process (a virus scanner,
@@ -487,6 +497,14 @@ fn free_backup_name(
     bail!(message())
 }
 
+/// The folder `path` is in: `.` for a path of a single name.
+fn folder_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 /// Removes the backups left by earlier updates (files or folders): `backup_path(target)` and the names that
 /// `swap_into_place` moves one to when it cannot remove it (`backup_alias_path`; no other name is touched). One that
 /// cannot be removed does not stop the others from being removed; the failures are reported together at the end. Does
@@ -496,10 +514,7 @@ pub fn remove_backup(target: &Path) -> Result<()> {
 }
 
 fn remove_backup_with(target: &Path, remove: impl Fn(&Path) -> std::io::Result<()>) -> Result<()> {
-    let dir = match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
+    let dir = folder_of(target);
     let name = backup_name(target);
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -544,6 +559,160 @@ fn is_backup_name(file_name: &OsStr, name: &OsStr) -> bool {
 /// Removes a file, a link (not what it points to) or a folder with everything in it.
 fn remove_path(path: &Path) -> std::io::Result<()> {
     if fs::symlink_metadata(path)?.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) }
+}
+
+/// Where the app runs, as `install_release` needs to know it.
+pub struct Env<'a> {
+    pub os: Os,
+    /// The target triple the app was built for (for example `x86_64-pc-windows-msvc`).
+    pub target_triple: &'a str,
+    /// The running exe, with symbolic links resolved when that is possible.
+    pub current_exe: &'a Path,
+    /// The running exe as `std::env::current_exe` gives it, before symbolic links are resolved.
+    pub current_exe_unresolved: &'a Path,
+    pub appimage: Option<&'a OsStr>,
+    pub appdir: Option<&'a OsStr>,
+    /// `APPDIR` with symbolic links resolved, tried when `appdir` does not hold the exe.
+    pub appdir_resolved: Option<&'a Path>,
+    /// The system's temporary folder, with symbolic links resolved when that is possible.
+    pub temp_dir: &'a Path,
+}
+
+/// The values `Env` borrows, taken from the running process.
+pub struct CurrentEnv {
+    os: Os,
+    current_exe: PathBuf,
+    current_exe_unresolved: PathBuf,
+    appimage: Option<OsString>,
+    appdir: Option<OsString>,
+    appdir_resolved: Option<PathBuf>,
+    temp_dir: PathBuf,
+}
+
+/// Reads where the app runs from the process: the OS it was built for, the running exe (with links resolved when that is
+/// possible, so that what is replaced is the real file), `APPIMAGE` and `APPDIR` (on Linux only), and the system's
+/// temporary folder. `Err` when this OS has no release file or the exe's place cannot be found.
+pub fn current_env() -> Result<CurrentEnv> {
+    let os = if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Mac
+    } else if cfg!(target_os = "linux") {
+        Os::Linux
+    } else {
+        bail!("この OS では自動で更新できません");
+    };
+    let exe = std::env::current_exe().context("実行ファイルの場所を調べられません")?;
+    // Resolved to replace the real file and to tell whether it is in the temporary folder. When that fails (on Windows
+    // `GetFinalPathNameByHandleW` can fail, on a RAM disk for one) the exe is kept as it is.
+    let current_exe = fs::canonicalize(&exe).unwrap_or_else(|_| exe.clone());
+    let (appimage, appdir) = if os == Os::Linux { (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR")) } else { (None, None) };
+    let appdir_resolved = resolved_appdir(appdir.as_deref());
+    // Resolved the same way as the exe, so that the two are spelled alike (on Windows both get the `\\?\` form) when
+    // the exe is checked for being under the temporary folder. A folder that cannot be resolved is kept as it is.
+    let temp_dir = std::env::temp_dir();
+    let temp_dir = fs::canonicalize(&temp_dir).unwrap_or(temp_dir);
+    Ok(CurrentEnv { os, current_exe, current_exe_unresolved: exe, appimage, appdir, appdir_resolved, temp_dir })
+}
+
+/// `APPDIR` with symbolic links resolved. `None` when it is not an absolute path, as with the rule for `APPDIR` in
+/// `ffmpeg`, or when it cannot be resolved.
+fn resolved_appdir(appdir: Option<&OsStr>) -> Option<PathBuf> {
+    appdir.filter(|dir| Path::new(dir).is_absolute()).and_then(|dir| fs::canonicalize(dir).ok())
+}
+
+impl CurrentEnv {
+    /// The values as `install_release` takes them.
+    pub fn env(&self) -> Env<'_> {
+        Env {
+            os: self.os,
+            target_triple: env!("LOUDNORM_TARGET"),
+            current_exe: &self.current_exe,
+            current_exe_unresolved: &self.current_exe_unresolved,
+            appimage: self.appimage.as_deref(),
+            appdir: self.appdir.as_deref(),
+            appdir_resolved: self.appdir_resolved.as_deref(),
+            temp_dir: &self.temp_dir,
+        }
+    }
+}
+
+/// `resolve_target` for `env`: with `appdir` as it is, and, when that fails, with `appdir_resolved`. On Linux the path
+/// of the AppImage has its symbolic links resolved (when that fails it is kept as it is), so that what is replaced is the
+/// file itself and not a link to it.
+fn resolve_env_target(env: &Env) -> Result<Target> {
+    let first = resolve_target(env.os, env.current_exe, env.appimage, env.appdir);
+    let mut target = match (first, env.appdir_resolved) {
+        (Err(_), Some(resolved)) => resolve_target(env.os, env.current_exe, env.appimage, Some(resolved.as_os_str()))?,
+        (first, _) => first?,
+    };
+    if env.os == Os::Linux
+        && let Ok(real) = fs::canonicalize(&target.path)
+    {
+        target.path = real;
+    }
+    Ok(target)
+}
+
+/// Removes what the last update left of the old version, when this app can update itself. Anything that goes wrong is
+/// ignored: on Windows the old exe can still be running just after an update, and it is removed at the start after.
+pub fn remove_previous_backup() {
+    let Ok(current) = current_env() else { return };
+    if let Ok(target) = resolve_env_target(&current.env()) {
+        let _ = remove_backup(&target.path);
+    }
+}
+
+/// The name of the file in a release that lists the SHA-256 of the others.
+const SUMS_NAME: &str = "SHA256SUMS.txt";
+
+/// Downloads the release file for this target and `SHA256SUMS.txt` with `fetch`, checks the file against its SHA-256,
+/// takes the app out into a new folder next to it, and swaps it in. Returns what was replaced.
+///
+/// Fails, changing nothing, and before anything is downloaded, when the app cannot update itself (see `resolve_target`),
+/// when on Windows the exe runs from the system's temporary folder (a zip opened without being extracted), when there is
+/// no release file for `env.target_triple`, when the release has no download URL for the file or the sums, or when a
+/// folder cannot be made next to the app (it cannot be written to).
+///
+/// Fails, changing nothing, after `SHA256SUMS.txt` is downloaded and before the release file is, when the sums cannot be
+/// read as text or have no line for the release file. Fails, changing nothing, when a download fails or the file does not
+/// match its SHA-256.
+pub fn install_release(release: &crate::update::Release, env: &Env, fetch: impl Fn(&str) -> Result<Vec<u8>>) -> Result<Target> {
+    let target = resolve_env_target(env)?;
+    // The exe as given is checked too, for when `temp_dir` could not be resolved and is spelled differently from `current_exe`.
+    if env.os == Os::Windows && (target.path.starts_with(env.temp_dir) || env.current_exe_unresolved.starts_with(env.temp_dir)) {
+        bail!("zip を展開せずに開いたまま起動しているため、更新できません。zip を展開し、展開したフォルダから起動し直してください");
+    }
+    let asset = crate::update::asset_name(&release.version, env.target_triple)
+        .ok_or_else(|| anyhow!("この環境（{}）向けの配布ファイルがありません", env.target_triple))?;
+    let kind = archive_kind(&asset).ok_or_else(|| anyhow!("配布ファイルの形式が分かりません: {asset}"))?;
+    let asset_url = crate::update::download_url(release, &asset).ok_or_else(|| anyhow!("リリースに {asset} がありません"))?;
+    let sums_url = crate::update::download_url(release, SUMS_NAME).ok_or_else(|| anyhow!("リリースに {SUMS_NAME} がありません"))?;
+
+    // Tried before downloading, so that a folder that cannot be written to is found without the download. The folder is
+    // removed again at once: the downloads take minutes, and one left in that time stays if the app is closed meanwhile.
+    let parent = folder_of(&target.path);
+    drop(Staging(create_staging_dir(parent, target.item).map_err(with_write_hint)?));
+
+    let sums = fetch(sums_url).with_context(|| format!("{SUMS_NAME} をダウンロードできません"))?;
+    let sums = String::from_utf8(sums).map_err(|_| anyhow!("{SUMS_NAME} を読めません"))?;
+    let expected = crate::update::sha256_from_sums(&sums, &asset).ok_or_else(|| anyhow!("{SUMS_NAME} に {asset} のハッシュがありません"))?;
+    let data = fetch(asset_url).with_context(|| format!("{asset} をダウンロードできません"))?;
+    verify_sha256(&data, &expected)?;
+
+    let work = Staging(create_staging_dir(parent, target.item).map_err(with_write_hint)?);
+    let new = extract_item(&data, kind, archive_top(&asset, kind), target.item, target.kind, &work.0)?;
+    swap_into_place(&new, &target.path)?;
+    Ok(target)
+}
+
+/// The name of the folder that holds everything in the release file `name`: the name without its extension.
+fn archive_top(name: &str, kind: ArchiveKind) -> &str {
+    let extension = match kind {
+        ArchiveKind::Zip => ".zip",
+        ArchiveKind::TarGz => ".tar.gz",
+    };
+    name.strip_suffix(extension).unwrap_or(name)
 }
 
 #[cfg(test)]
@@ -1783,6 +1952,33 @@ mod tests {
     }
 
     #[test]
+    fn swap_into_place_tells_to_move_the_app_to_a_writable_place_when_the_old_version_cannot_be_moved_aside_for_lack_of_permission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+
+        let result = swap_into_place_with(&new, &target, remove_path, failing_to_rename(vec![target.clone()]));
+
+        assert!(result.is_err(), "{result:?}");
+        let text = error_text(&result);
+        assert!(text.contains("書き込める場所に置いてから更新してください"), "{result:?}");
+        assert!(text.contains(&format!("今の版を退避できません: {}", target.display())), "{result:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"old exe");
+    }
+
+    #[test]
+    fn swap_into_place_does_not_tell_to_move_the_app_when_the_old_version_cannot_be_moved_aside_for_another_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (target, new) = installed_exe_and_new_exe(tmp.path());
+        let rename_that_is_refused = |_: &Path, _: &Path| Err(std::io::Error::other("cannot be moved"));
+
+        let result = swap_into_place_with(&new, &target, remove_path, rename_that_is_refused);
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("今の版を退避できません: {}", target.display())), "{result:?}");
+        assert!(!error_text(&result).contains("書き込める場所に置いてから更新してください"), "{result:?}");
+    }
+
+    #[test]
     fn swap_into_place_goes_on_when_an_earlier_backup_is_gone_by_the_time_it_is_removed() {
         let tmp = tempfile::tempdir().unwrap();
         let (target, new) = installed_exe_and_new_exe(tmp.path());
@@ -1889,5 +2085,512 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
         assert_eq!(tries, 1);
         assert_eq!(waits, Vec::<std::time::Duration>::new());
+    }
+
+    /// Where the files of the release v0.5.0 of this repository are downloaded from.
+    const DOWNLOADS_V0_5_0: &str = "https://github.com/htsign/loudnorm/releases/download/v0.5.0/";
+
+    const WINDOWS_TRIPLE: &str = "x86_64-pc-windows-msvc";
+    const WINDOWS_ASSET: &str = "loudnorm-v0.5.0-x86_64-pc-windows-msvc.zip";
+    const WINDOWS_TOP: &str = "loudnorm-v0.5.0-x86_64-pc-windows-msvc";
+
+    /// The release v0.5.0 with `assets` as its `(name, url)` files.
+    fn release_v0_5_0(assets: &[(&str, &str)]) -> crate::update::Release {
+        crate::update::Release {
+            version: crate::update::Version::parse("0.5.0").unwrap(),
+            url: "https://github.com/htsign/loudnorm/releases/tag/v0.5.0".to_owned(),
+            assets: assets.iter().map(|&(name, url)| crate::update::Asset { name: name.to_owned(), url: url.to_owned() }).collect(),
+        }
+    }
+
+    /// The release v0.5.0 with each of `names` at its own download URL.
+    fn release_with(names: &[&str]) -> crate::update::Release {
+        let urls: Vec<String> = names.iter().map(|name| format!("{DOWNLOADS_V0_5_0}{name}")).collect();
+        let assets: Vec<(&str, &str)> = names.iter().copied().zip(urls.iter().map(String::as_str)).collect();
+        release_v0_5_0(&assets)
+    }
+
+    /// A `SHA256SUMS.txt` line for `data` named `name`, as `sha256sum` writes it.
+    fn sums_line(name: &str, data: &[u8]) -> String {
+        let hex: String = Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect();
+        format!("{hex}  {name}\n")
+    }
+
+    /// A stand-in for downloading: it answers the download URL of v0.5.0 of each file it holds with the file, fails on
+    /// any other URL, and records every URL it is asked for.
+    struct Downloads {
+        files: Vec<(String, Vec<u8>)>,
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Downloads {
+        fn new(files: &[(&str, &[u8])]) -> Downloads {
+            let files = files.iter().map(|&(name, data)| (format!("{DOWNLOADS_V0_5_0}{name}"), data.to_vec())).collect();
+            Downloads { files, asked: std::cell::RefCell::new(Vec::new()) }
+        }
+
+        /// The release file `asset` holding `data`, and a `SHA256SUMS.txt` listing it correctly.
+        fn release_file(asset: &str, data: &[u8]) -> Downloads {
+            Downloads::new(&[(asset, data), ("SHA256SUMS.txt", sums_line(asset, data).as_bytes())])
+        }
+
+        fn fetch(&self, url: &str) -> Result<Vec<u8>> {
+            self.asked.borrow_mut().push(url.to_owned());
+            match self.files.iter().find(|(u, _)| u == url) {
+                Some((_, data)) => Ok(data.clone()),
+                None => bail!("no such download: {url}"),
+            }
+        }
+
+        fn asked(&self) -> Vec<String> {
+            self.asked.borrow().clone()
+        }
+    }
+
+    /// An `Env` for `os` and `target_triple` with no AppImage variables.
+    fn env<'a>(os: Os, target_triple: &'a str, current_exe: &'a Path, temp_dir: &'a Path) -> Env<'a> {
+        Env { os, target_triple, current_exe, current_exe_unresolved: current_exe, appimage: None, appdir: None, appdir_resolved: None, temp_dir }
+    }
+
+    /// `<tmp>/app/loudnorm.exe` holding `old exe`, and an empty `<tmp>/systemp` for the system's temporary folder. Returns
+    /// the app's folder, the exe and the temporary folder.
+    fn installed_windows_exe(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let app = tmp.join("app");
+        fs::create_dir(&app).unwrap();
+        let exe = app.join("loudnorm.exe");
+        fs::write(&exe, b"old exe").unwrap();
+        let systemp = tmp.join("systemp");
+        fs::create_dir(&systemp).unwrap();
+        (app, exe, systemp)
+    }
+
+    /// The Windows release zip, holding `new exe` as the exe next to the README.
+    fn windows_zip() -> Vec<u8> {
+        archive(
+            ArchiveKind::Zip,
+            &[
+                Entry::Dir(&format!("{WINDOWS_TOP}/")),
+                Entry::File(&format!("{WINDOWS_TOP}/README.md"), b"readme", 0o644),
+                Entry::File(&format!("{WINDOWS_TOP}/loudnorm.exe"), b"new exe", 0o755),
+            ],
+        )
+    }
+
+    #[test]
+    fn install_release_on_windows_puts_the_new_exe_in_place_keeps_the_old_one_as_the_backup_and_leaves_no_work_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, exe, systemp) = installed_windows_exe(tmp.path());
+        let downloads = Downloads::release_file(WINDOWS_ASSET, &windows_zip());
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp), |url| {
+            downloads.fetch(url)
+        });
+
+        assert_eq!(result.unwrap(), Target { path: exe.clone(), item: "loudnorm.exe", kind: ItemKind::File });
+        assert_eq!(fs::read(&exe).unwrap(), b"new exe");
+        assert_eq!(fs::read(app.join(".loudnorm.exe.old")).unwrap(), b"old exe");
+        assert_eq!(paths_under(&app), [".loudnorm.exe.old", "loudnorm.exe"]);
+    }
+
+    const LINUX_TRIPLE: &str = "x86_64-unknown-linux-gnu";
+    const LINUX_ASSET: &str = "loudnorm-v0.5.0-x86_64-unknown-linux-gnu.tar.gz";
+    const LINUX_TOP: &str = "loudnorm-v0.5.0-x86_64-unknown-linux-gnu";
+
+    /// `<tmp>/app/loudnorm.AppImage` holding `old image`, and an empty `<tmp>/systemp`. Returns the app's folder, the
+    /// AppImage and the temporary folder.
+    fn installed_appimage(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let app = tmp.join("app");
+        fs::create_dir(&app).unwrap();
+        let appimage = app.join("loudnorm.AppImage");
+        fs::write(&appimage, b"old image").unwrap();
+        let systemp = tmp.join("systemp");
+        fs::create_dir(&systemp).unwrap();
+        (app, appimage, systemp)
+    }
+
+    /// The Linux release tar.gz, holding `new image` as the AppImage next to the README.
+    fn linux_tar_gz() -> Vec<u8> {
+        archive(
+            ArchiveKind::TarGz,
+            &[
+                Entry::Dir(&format!("{LINUX_TOP}/")),
+                Entry::File(&format!("{LINUX_TOP}/README.md"), b"readme", 0o644),
+                Entry::File(&format!("{LINUX_TOP}/loudnorm.AppImage"), b"new image", 0o755),
+            ],
+        )
+    }
+
+    /// The root of `tmp` with its links resolved. Used for the Linux tests that compare the replaced path: `install_release`
+    /// resolves it on Linux, and the temporary folder is spelled through links on some systems (macOS `/var`, Windows 8.3 names).
+    fn resolved_root(tmp: &tempfile::TempDir) -> PathBuf {
+        fs::canonicalize(tmp.path()).unwrap()
+    }
+
+    #[test]
+    fn install_release_on_linux_replaces_the_appimage_the_exe_runs_from() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = resolved_root(&tmp);
+        let (app, appimage, systemp) = installed_appimage(&root);
+        let appdir = root.join("mnt");
+        let exe = appdir.join("usr").join("bin").join("loudnorm");
+        let downloads = Downloads::release_file(LINUX_ASSET, &linux_tar_gz());
+        let env = Env { appimage: Some(appimage.as_os_str()), appdir: Some(appdir.as_os_str()), ..env(Os::Linux, LINUX_TRIPLE, &exe, &systemp) };
+
+        let result = install_release(&release_with(&[LINUX_ASSET, "SHA256SUMS.txt"]), &env, |url| downloads.fetch(url));
+
+        assert_eq!(result.unwrap(), Target { path: appimage.clone(), item: "loudnorm.AppImage", kind: ItemKind::File });
+        assert_eq!(fs::read(&appimage).unwrap(), b"new image");
+        assert_eq!(fs::read(app.join(".loudnorm.AppImage.old")).unwrap(), b"old image");
+        assert_eq!(paths_under(&app), [".loudnorm.AppImage.old", "loudnorm.AppImage"]);
+    }
+
+    #[test]
+    fn install_release_on_linux_replaces_the_appimage_when_only_the_resolved_appdir_holds_the_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = resolved_root(&tmp);
+        let (app, appimage, systemp) = installed_appimage(&root);
+        let appdir_through_link = root.join("link").join("mnt");
+        let appdir_resolved = root.join("mnt");
+        let exe = appdir_resolved.join("usr").join("bin").join("loudnorm");
+        let downloads = Downloads::release_file(LINUX_ASSET, &linux_tar_gz());
+        let env = Env {
+            appimage: Some(appimage.as_os_str()),
+            appdir: Some(appdir_through_link.as_os_str()),
+            appdir_resolved: Some(&appdir_resolved),
+            ..env(Os::Linux, LINUX_TRIPLE, &exe, &systemp)
+        };
+
+        let result = install_release(&release_with(&[LINUX_ASSET, "SHA256SUMS.txt"]), &env, |url| downloads.fetch(url));
+
+        assert_eq!(result.unwrap(), Target { path: appimage.clone(), item: "loudnorm.AppImage", kind: ItemKind::File });
+        assert_eq!(fs::read(&appimage).unwrap(), b"new image");
+        assert_eq!(fs::read(app.join(".loudnorm.AppImage.old")).unwrap(), b"old image");
+        assert_eq!(paths_under(&app), [".loudnorm.AppImage.old", "loudnorm.AppImage"]);
+    }
+
+    #[test]
+    fn install_release_on_macos_replaces_the_app_bundle_holding_the_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("app");
+        let bundle = app.join("loudnorm.app");
+        fs::create_dir_all(exe_in_bundle(&bundle).parent().unwrap()).unwrap();
+        fs::write(exe_in_bundle(&bundle), b"old binary").unwrap();
+        let systemp = tmp.path().join("systemp");
+        fs::create_dir(&systemp).unwrap();
+        let (asset, top) = ("loudnorm-v0.5.0-aarch64-apple-darwin.zip", "loudnorm-v0.5.0-aarch64-apple-darwin");
+        let data = archive(
+            ArchiveKind::Zip,
+            &[
+                Entry::Dir(&format!("{top}/")),
+                Entry::File(&format!("{top}/README.md"), b"readme", 0o644),
+                Entry::Dir(&format!("{top}/loudnorm.app/")),
+                Entry::Dir(&format!("{top}/loudnorm.app/Contents/")),
+                Entry::File(&format!("{top}/loudnorm.app/Contents/Info.plist"), b"<plist/>", 0o644),
+                Entry::Dir(&format!("{top}/loudnorm.app/Contents/MacOS/")),
+                Entry::File(&format!("{top}/loudnorm.app/Contents/MacOS/loudnorm"), b"new binary", 0o755),
+            ],
+        );
+        let downloads = Downloads::release_file(asset, &data);
+        let exe = exe_in_bundle(&bundle);
+
+        let result = install_release(&release_with(&[asset, "SHA256SUMS.txt"]), &env(Os::Mac, "aarch64-apple-darwin", &exe, &systemp), |url| {
+            downloads.fetch(url)
+        });
+
+        assert_eq!(result.unwrap(), Target { path: bundle.clone(), item: "loudnorm.app", kind: ItemKind::Dir });
+        assert_eq!(fs::read(exe_in_bundle(&bundle)).unwrap(), b"new binary");
+        assert_eq!(fs::read(bundle.join("Contents").join("Info.plist")).unwrap(), b"<plist/>");
+        assert_eq!(fs::read(exe_in_bundle(&app.join(".loudnorm.app.old"))).unwrap(), b"old binary");
+        assert_eq!(
+            paths_under(&app),
+            [
+                ".loudnorm.app.old",
+                ".loudnorm.app.old/Contents",
+                ".loudnorm.app.old/Contents/MacOS",
+                ".loudnorm.app.old/Contents/MacOS/loudnorm",
+                "loudnorm.app",
+                "loudnorm.app/Contents",
+                "loudnorm.app/Contents/Info.plist",
+                "loudnorm.app/Contents/MacOS",
+                "loudnorm.app/Contents/MacOS/loudnorm",
+            ]
+        );
+    }
+
+    #[test]
+    fn install_release_fails_and_leaves_the_app_as_it_was_when_the_download_does_not_match_its_sha256() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, exe, systemp) = installed_windows_exe(tmp.path());
+        let data = windows_zip();
+        let mut sums = sums_line(WINDOWS_ASSET, &data);
+        let first = if sums.starts_with('0') { "1" } else { "0" };
+        sums.replace_range(..1, first);
+        let downloads = Downloads::new(&[(WINDOWS_ASSET, &data), ("SHA256SUMS.txt", sums.as_bytes())]);
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp), |url| {
+            downloads.fetch(url)
+        });
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("ハッシュ（SHA-256）が一致しません"), "{result:?}");
+        assert_eq!(fs::read(&exe).unwrap(), b"old exe");
+        assert_eq!(paths_under(&app), ["loudnorm.exe"]);
+    }
+
+    #[test]
+    fn install_release_fails_and_leaves_the_app_as_it_was_when_sha256sums_has_no_line_for_the_release_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, exe, systemp) = installed_windows_exe(tmp.path());
+        let data = windows_zip();
+        let other_only = sums_line("loudnorm-v0.5.0-aarch64-pc-windows-msvc.zip", &data);
+        let downloads = Downloads::new(&[(WINDOWS_ASSET, &data), ("SHA256SUMS.txt", other_only.as_bytes())]);
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp), |url| {
+            downloads.fetch(url)
+        });
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("SHA256SUMS.txt に {WINDOWS_ASSET} のハッシュがありません")), "{result:?}");
+        assert_eq!(fs::read(&exe).unwrap(), b"old exe");
+        assert_eq!(paths_under(&app), ["loudnorm.exe"]);
+    }
+
+    #[test]
+    fn install_release_fails_without_downloading_when_the_release_gives_no_download_url_for_the_release_file_or_the_sums() {
+        let in_another_tag = format!("https://github.com/htsign/loudnorm/releases/download/v0.1.0/{WINDOWS_ASSET}");
+        let sums_url = format!("{DOWNLOADS_V0_5_0}SHA256SUMS.txt");
+        let asset_url = format!("{DOWNLOADS_V0_5_0}{WINDOWS_ASSET}");
+        let no_asset = format!("リリースに {WINDOWS_ASSET} がありません");
+        let no_sums = "リリースに SHA256SUMS.txt がありません".to_owned();
+        let cases = [
+            ("no release file", release_v0_5_0(&[("SHA256SUMS.txt", &sums_url)]), &no_asset),
+            ("release file in another tag", release_v0_5_0(&[(WINDOWS_ASSET, &in_another_tag), ("SHA256SUMS.txt", &sums_url)]), &no_asset),
+            ("no SHA256SUMS.txt", release_v0_5_0(&[(WINDOWS_ASSET, &asset_url)]), &no_sums),
+        ];
+
+        for (case, release, message) in cases {
+            let tmp = tempfile::tempdir().unwrap();
+            let (app, exe, systemp) = installed_windows_exe(tmp.path());
+            let downloads = Downloads::release_file(WINDOWS_ASSET, &windows_zip());
+
+            let result = install_release(&release, &env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp), |url| downloads.fetch(url));
+
+            assert!(result.is_err(), "{case}: {result:?}");
+            assert!(error_text(&result).contains(message.as_str()), "{case}: {result:?}");
+            assert_eq!(downloads.asked(), Vec::<String>::new(), "{case}");
+            assert_eq!(fs::read(&exe).unwrap(), b"old exe", "{case}");
+            assert_eq!(paths_under(&app), ["loudnorm.exe"], "{case}");
+        }
+    }
+
+    #[test]
+    fn install_release_on_windows_fails_with_a_message_on_extracting_without_downloading_when_the_exe_runs_from_the_temp_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let systemp = tmp.path().join("systemp");
+        let opened_zip = systemp.join("Temp1_loudnorm-v0.4.2-x86_64-pc-windows-msvc.zip").join("loudnorm-v0.4.2-x86_64-pc-windows-msvc");
+        fs::create_dir_all(&opened_zip).unwrap();
+        let exe = opened_zip.join("loudnorm.exe");
+        fs::write(&exe, b"old exe").unwrap();
+        let downloads = Downloads::release_file(WINDOWS_ASSET, &windows_zip());
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp), |url| {
+            downloads.fetch(url)
+        });
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("zip を展開せずに"), "{result:?}");
+        assert_eq!(downloads.asked(), Vec::<String>::new());
+        assert_eq!(fs::read(&exe).unwrap(), b"old exe");
+    }
+
+    #[test]
+    fn install_release_fails_without_downloading_for_a_target_triple_with_no_release_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, exe, systemp) = installed_windows_exe(tmp.path());
+        let downloads = Downloads::release_file(WINDOWS_ASSET, &windows_zip());
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env(Os::Windows, "wasm32-unknown-unknown", &exe, &systemp), |url| {
+            downloads.fetch(url)
+        });
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("この環境（wasm32-unknown-unknown）向けの配布ファイルがありません"), "{result:?}");
+        assert_eq!(downloads.asked(), Vec::<String>::new());
+        assert_eq!(paths_under(&app), ["loudnorm.exe"]);
+    }
+
+    #[test]
+    fn install_release_fails_with_the_download_error_and_leaves_the_app_as_it_was_when_a_download_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, exe, systemp) = installed_windows_exe(tmp.path());
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp), |_| {
+            Err(anyhow!("接続が切れました"))
+        });
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("接続が切れました"), "{result:?}");
+        assert_eq!(fs::read(&exe).unwrap(), b"old exe");
+        assert_eq!(paths_under(&app), ["loudnorm.exe"]);
+    }
+
+    #[test]
+    fn install_release_fails_without_downloading_the_release_file_when_sha256sums_is_not_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, exe, systemp) = installed_windows_exe(tmp.path());
+        let downloads = Downloads::new(&[(WINDOWS_ASSET, &windows_zip()), ("SHA256SUMS.txt", &[0xff, 0xfe])]);
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp), |url| {
+            downloads.fetch(url)
+        });
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("SHA256SUMS.txt を読めません"), "{result:?}");
+        assert_eq!(downloads.asked(), [format!("{DOWNLOADS_V0_5_0}SHA256SUMS.txt")]);
+        assert_eq!(fs::read(&exe).unwrap(), b"old exe");
+        assert_eq!(paths_under(&app), ["loudnorm.exe"]);
+    }
+
+    #[test]
+    fn install_release_fails_and_leaves_the_app_as_it_was_when_only_the_release_file_cannot_be_downloaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, exe, systemp) = installed_windows_exe(tmp.path());
+        let sums = sums_line(WINDOWS_ASSET, &windows_zip());
+        let downloads = Downloads::new(&[("SHA256SUMS.txt", sums.as_bytes())]);
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp), |url| {
+            downloads.fetch(url)
+        });
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains(&format!("{WINDOWS_ASSET} をダウンロードできません")), "{result:?}");
+        assert_eq!(downloads.asked(), [format!("{DOWNLOADS_V0_5_0}SHA256SUMS.txt"), format!("{DOWNLOADS_V0_5_0}{WINDOWS_ASSET}")]);
+        assert_eq!(fs::read(&exe).unwrap(), b"old exe");
+        assert_eq!(paths_under(&app), ["loudnorm.exe"]);
+    }
+
+    #[test]
+    fn install_release_leaves_the_app_folder_as_it_is_until_the_downloads_are_done() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, exe, systemp) = installed_windows_exe(tmp.path());
+        let downloads = Downloads::release_file(WINDOWS_ASSET, &windows_zip());
+        let seen = std::cell::RefCell::new(Vec::new());
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp), |url| {
+            seen.borrow_mut().push(paths_under(&app));
+            downloads.fetch(url)
+        });
+
+        result.unwrap();
+        assert_eq!(seen.into_inner(), vec![vec!["loudnorm.exe".to_owned()]; 2]);
+    }
+
+    #[test]
+    fn install_release_fails_without_downloading_when_the_app_folder_does_not_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let systemp = tmp.path().join("systemp");
+        fs::create_dir(&systemp).unwrap();
+        let exe = tmp.path().join("missing").join("loudnorm.exe");
+        let downloads = Downloads::release_file(WINDOWS_ASSET, &windows_zip());
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp), |url| {
+            downloads.fetch(url)
+        });
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("展開用のフォルダを作れません"), "{result:?}");
+        assert_eq!(downloads.asked(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn install_release_on_linux_fails_without_downloading_when_neither_appdir_holds_the_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, appimage, systemp) = installed_appimage(tmp.path());
+        let exe = tmp.path().join("elsewhere").join("loudnorm");
+        let (appdir, appdir_resolved) = (tmp.path().join("mnt"), tmp.path().join("real-mnt"));
+        let downloads = Downloads::release_file(LINUX_ASSET, &linux_tar_gz());
+        let env = Env {
+            appimage: Some(appimage.as_os_str()),
+            appdir: Some(appdir.as_os_str()),
+            appdir_resolved: Some(&appdir_resolved),
+            ..env(Os::Linux, LINUX_TRIPLE, &exe, &systemp)
+        };
+
+        let result = install_release(&release_with(&[LINUX_ASSET, "SHA256SUMS.txt"]), &env, |url| downloads.fetch(url));
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("AppImage から起動していない"), "{result:?}");
+        assert_eq!(downloads.asked(), Vec::<String>::new());
+        assert_eq!(fs::read(&appimage).unwrap(), b"old image");
+        assert_eq!(paths_under(&app), ["loudnorm.AppImage"]);
+    }
+
+    #[test]
+    fn install_release_on_windows_fails_without_downloading_when_the_exe_runs_from_the_temp_folder_that_could_only_be_given_unresolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, exe, systemp) = installed_windows_exe(tmp.path());
+        let unresolved = systemp.join("Temp1_loudnorm-v0.4.2-x86_64-pc-windows-msvc.zip").join("loudnorm.exe");
+        let downloads = Downloads::release_file(WINDOWS_ASSET, &windows_zip());
+        let env = Env { current_exe_unresolved: &unresolved, ..env(Os::Windows, WINDOWS_TRIPLE, &exe, &systemp) };
+
+        let result = install_release(&release_with(&[WINDOWS_ASSET, "SHA256SUMS.txt"]), &env, |url| downloads.fetch(url));
+
+        assert!(result.is_err(), "{result:?}");
+        assert!(error_text(&result).contains("zip を展開せずに"), "{result:?}");
+        assert_eq!(downloads.asked(), Vec::<String>::new());
+        assert_eq!(fs::read(&exe).unwrap(), b"old exe");
+        assert_eq!(paths_under(&app), ["loudnorm.exe"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_release_on_linux_replaces_the_file_an_appimage_link_points_to_and_leaves_the_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (app, appimage, systemp) = installed_appimage(tmp.path());
+        let links = tmp.path().join("links");
+        fs::create_dir(&links).unwrap();
+        let link = links.join("loudnorm.AppImage");
+        std::os::unix::fs::symlink(&appimage, &link).unwrap();
+        let appdir = tmp.path().join("mnt");
+        let exe = appdir.join("usr").join("bin").join("loudnorm");
+        let downloads = Downloads::release_file(LINUX_ASSET, &linux_tar_gz());
+        let env = Env { appimage: Some(link.as_os_str()), appdir: Some(appdir.as_os_str()), ..env(Os::Linux, LINUX_TRIPLE, &exe, &systemp) };
+
+        let result = install_release(&release_with(&[LINUX_ASSET, "SHA256SUMS.txt"]), &env, |url| downloads.fetch(url));
+
+        let real = fs::canonicalize(&appimage).unwrap();
+        assert_eq!(result.unwrap(), Target { path: real, item: "loudnorm.AppImage", kind: ItemKind::File });
+        assert_eq!(fs::read(&appimage).unwrap(), b"new image");
+        assert_eq!(fs::read(app.join(".loudnorm.AppImage.old")).unwrap(), b"old image");
+        assert_eq!(fs::read_link(&link).unwrap(), appimage);
+        assert_eq!(paths_under(&links), ["loudnorm.AppImage"]);
+    }
+
+    #[test]
+    fn resolved_appdir_is_none_for_a_relative_appdir() {
+        let resolved = resolved_appdir(Some(OsStr::new(".")));
+
+        assert_eq!(resolved, None);
+    }
+
+    #[test]
+    fn resolved_appdir_is_none_without_appdir() {
+        let resolved = resolved_appdir(None);
+
+        assert_eq!(resolved, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolved_appdir_follows_the_links_of_an_absolute_appdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let resolved = resolved_appdir(Some(link.as_os_str()));
+
+        assert_eq!(resolved, Some(fs::canonicalize(&real).unwrap()));
     }
 }

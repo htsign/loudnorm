@@ -20,6 +20,19 @@ const DOWNLOAD_URL_PREFIX: &str = "https://github.com/htsign/loudnorm/releases/d
 /// Upper bound for the whole request (connect, send and read).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Upper bound for the whole of a download of a release file (10 to 25 MB). ureq has no limit on how long a transfer may
+/// go without data, so this is long enough for a slow line.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Upper bound for establishing the connection of a download (name lookup excluded, TLS handshake included).
+const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The most bytes a download may hold; ureq stops at 10 MiB unless told otherwise.
+const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
+
+/// The `User-Agent` header of every request, which GitHub requires.
+const USER_AGENT: &str = concat!("loudnorm/", env!("CARGO_PKG_VERSION"));
+
 /// A release version `major.minor.patch`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Version {
@@ -218,7 +231,7 @@ pub fn fetch_latest() -> Result<Release> {
     let mut resp = agent
         .get(LATEST_RELEASE_URL)
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", concat!("loudnorm/", env!("CARGO_PKG_VERSION")))
+        .header("User-Agent", USER_AGENT)
         .call()
         .map_err(|e| match e {
             ureq::Error::StatusCode(code) => anyhow!("GitHub が HTTP {code} を返しました"),
@@ -226,6 +239,23 @@ pub fn fetch_latest() -> Result<Release> {
         })?;
     let body = resp.body_mut().read_to_string().context("応答を読み取れませんでした")?;
     latest_from_json(&body).ok_or_else(|| anyhow!("最新のリリースを読み取れませんでした"))
+}
+
+/// Downloads `url` (a release file or `SHA256SUMS.txt`) into memory. Redirects are followed, as GitHub answers a release
+/// file's URL with one to its storage, but only to https URLs. Blocks until the file arrives or the request times out
+/// (30 seconds to connect, 30 minutes in all), so call it off the UI thread.
+pub fn download(url: &str) -> Result<Vec<u8>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(DOWNLOAD_TIMEOUT))
+        .timeout_connect(Some(DOWNLOAD_CONNECT_TIMEOUT))
+        .https_only(true)
+        .build()
+        .into();
+    let mut resp = agent.get(url).header("User-Agent", USER_AGENT).call().map_err(|e| match e {
+        ureq::Error::StatusCode(code) => anyhow!("ダウンロード先が HTTP {code} を返しました"),
+        e => anyhow!("通信に失敗しました: {e}"),
+    })?;
+    resp.body_mut().with_config().limit(MAX_DOWNLOAD_BYTES).read_to_vec().context("ダウンロードの途中で失敗しました")
 }
 
 #[cfg(test)]
@@ -793,5 +823,15 @@ mod tests {
         let hash = sha256_from_sums(&sums, WINDOWS_ZIP);
 
         assert_eq!(hash, Some(HASH_A));
+    }
+
+    /// Needs the network and GitHub, so it is skipped unless asked for (`cargo test -- --ignored`).
+    #[test]
+    #[ignore = "downloads from GitHub"]
+    fn download_follows_the_redirect_of_a_release_file_and_returns_its_body() {
+        let body = download("https://github.com/htsign/loudnorm/releases/download/v0.4.0/SHA256SUMS.txt").unwrap();
+
+        let sums = String::from_utf8(body).unwrap();
+        assert!(sha256_from_sums(&sums, "loudnorm-v0.4.0-x86_64-pc-windows-msvc.zip").is_some(), "{sums}");
     }
 }
