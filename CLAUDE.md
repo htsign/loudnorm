@@ -13,8 +13,9 @@
 | `src/lossless.rs` | 無劣化の補正（MP3 global_gain、Opus ヘッダゲイン）と MP3 のタグ位置の判定 |
 | `src/ffmpeg.rs` | ffmpeg / ffprobe の検出と実行 |
 | `src/settings.rs` | 設定ファイル（INI）の読み書き |
-| `src/update.rs` | 更新の確認（GitHub Releases の最新版の取得と版の比較） |
-| `build.rs` | Windows で exe にアイコン（`assets/icon.ico`）を埋め込む |
+| `src/update.rs` | 更新の確認（GitHub Releases の最新版の取得と版の比較）と、配布ファイルの名前・URL・SHA-256 の特定とダウンロード |
+| `src/self_update.rs` | 自己更新（置き換える対象の特定、SHA-256 の照合、アプリの取り出し、差し替え、退避した旧版の片付け） |
+| `build.rs` | ビルド対象の target triple を `LOUDNORM_TARGET` として渡す（自己更新が配布ファイルを選ぶため）。Windows で exe にアイコン（`assets/icon.ico`）を埋め込む |
 | `assets/` | アイコン（SVG 原画、.ico / .icns / .png） |
 | `tools/make_icons/` | アイコンを SVG から作り直す Rust 製ツール（resvg）。本体のビルドには含まれず、独自の `Cargo.toml` / `Cargo.lock` を持つ |
 | `packaging/` | 配布物の素材（Linux の `.desktop` と AppImage を作る `make-appimage.sh`、macOS の `Info.plist` の雛形） |
@@ -86,6 +87,25 @@
 ### 処理
 - 解析と適用は曲単位で並列に実行する。並列数の既定は論理コア数 − 1（最低 1）。
 - GPU はオーディオのエンコード・デコードに使えない（NVENC / NVDEC は映像専用）。
+
+### 更新
+- 「ヘルプ」→「バージョン情報…」の「更新」で、動いているアプリ自身を新しいリリースに置き換える（Windows は exe、Linux は `$APPIMAGE` の AppImage、macOS は `.app` 全体）。
+  - 旧版は同じフォルダの `.<名前>.old`（例: `.loudnorm.exe.old`）へ名前を変えて退避してから、新しい版を置く（Windows では動いている exe を消せないため）。
+  - 退避した旧版は次の起動時に消す。
+    - 消し終わるまで「更新」は押せない。
+  - Linux で AppImage から起動していないとき、Windows で exe が一時フォルダの下にあるとき（zip を展開せずに開いたとき）、macOS で `.app` の中から起動していないときや App Translocation の下（パスに `AppTranslocation` を含む）で動いているときは更新しない。
+- ダウンロードするのは、この target の配布ファイル（`loudnorm-v<version>-<target>.{zip,tar.gz}`）と `SHA256SUMS.txt` だけにする。
+  - URL は `https://github.com/htsign/loudnorm/releases/download/v<version>/<ファイル名>` と一致するものに限る。
+  - 配布ファイルは `SHA256SUMS.txt` の SHA-256 と照合してから使う。
+  - https だけを使い、サイズの上限（200 MiB）とタイムアウト（接続 30 秒、全体 30 分）を設ける。
+- アーカイブからはアプリの項目（`loudnorm.exe`・`loudnorm.AppImage`・`loudnorm.app`）だけを取り出す。
+  - その下にリンクや `..` などを含むパスがあれば、何も取り出さずに失敗させる。
+- 設定は新しい版を起動する直前に最後の保存をし、起動できた後は保存しない（新しい版が保存した設定を古いプロセスが上書きしないため）。
+- 解析中・適用中は更新できない。
+  - 更新中はほかの操作も始められない。
+- 起動時の更新の確認は「設定」→「環境設定…」で止められる（`settings.ini` の `[update]` `check_on_startup`）。
+  - 手動の確認と更新は、この設定にかかわらず通信する。
+- 更新の確認と自己更新の通信では、プロキシは環境変数（`HTTPS_PROXY` など）からだけ読み、TLS のルート証明書は同梱の webpki-roots を使う（OS の証明書ストアは使わない）。
 
 ### Windows
 - 起動時にコンソールを開かない（`windows_subsystem = "windows"`）。`--cli` のときだけ親プロセスのコンソールに接続する。
