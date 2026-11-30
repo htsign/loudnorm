@@ -913,16 +913,18 @@ impl App {
                 Err(e) => ui.label(RichText::new(format!("⚠ {e}")).small().color(WARN)),
             };
         });
+        // The pickers block the UI thread, which would hold back starting the new version once an update has installed.
+        let enabled = !self.installing();
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.ff_hint).desired_width(260.0).hint_text("ffmpeg の場所（任意）"));
             let mut relocate = false;
-            if ui.small_button("フォルダ…").on_hover_text("ffmpeg と ffprobe があるフォルダを選ぶ").clicked() {
+            if ui.add_enabled(enabled, egui::Button::new("フォルダ…").small()).on_hover_text("ffmpeg と ffprobe があるフォルダを選ぶ").clicked() {
                 if let Some(p) = rfd::FileDialog::new().set_title("ffmpeg のあるフォルダ").pick_folder() {
                     self.ff_hint = p.display().to_string();
                     relocate = true;
                 }
             }
-            if ui.small_button("ファイル…").on_hover_text("ffmpeg の実行ファイルを選ぶ").clicked() {
+            if ui.add_enabled(enabled, egui::Button::new("ファイル…").small()).on_hover_text("ffmpeg の実行ファイルを選ぶ").clicked() {
                 let mut d = rfd::FileDialog::new().set_title("ffmpeg の実行ファイル");
                 if cfg!(windows) {
                     d = d.add_filter("ffmpeg.exe", &["exe"]);
@@ -932,7 +934,7 @@ impl App {
                     relocate = true;
                 }
             }
-            if ui.small_button("再検出").clicked() || relocate {
+            if ui.add_enabled(enabled, egui::Button::new("再検出").small()).clicked() || relocate {
                 self.relocate_ffmpeg();
             }
         });
@@ -951,7 +953,7 @@ impl App {
     }
 
     /// Draws the menu bar; returns true when フォルダを開く… was chosen (the blocking picker is opened by the caller after the menu is drawn).
-    fn menu_bar_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool) -> bool {
+    fn menu_bar_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, busy: bool, installing: bool) -> bool {
         let mut open_folder = false;
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("ファイル", |ui| {
@@ -966,7 +968,7 @@ impl App {
                 }
             });
             ui.menu_button("設定", |ui| {
-                if ui.button("環境設定…").clicked() {
+                if ui.add_enabled(!installing, egui::Button::new("環境設定…")).clicked() {
                     ui.close();
                     self.show_prefs = true;
                 }
@@ -1120,7 +1122,7 @@ impl eframe::App for App {
         }
 
         egui::Panel::top("menubar").show(ui, |ui| {
-            if self.menu_bar_ui(ui, &ctx, busy) {
+            if self.menu_bar_ui(ui, &ctx, busy, installing) {
                 self.open_folder_at = Some(ctx.cumulative_frame_nr() + 2);
                 ctx.request_repaint();
             }
@@ -1147,7 +1149,7 @@ impl eframe::App for App {
             if let Err(e) = &self.ff {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(format!("⚠ {e}")).small().color(WARN));
-                    if ui.link(RichText::new("環境設定を開く").small()).clicked() {
+                    if ui.add_enabled(!installing, egui::Link::new(RichText::new("環境設定を開く").small())).clicked() {
                         self.show_prefs = true;
                     }
                 });
