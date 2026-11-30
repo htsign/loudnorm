@@ -1,5 +1,6 @@
 //! egui front end.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -12,7 +13,7 @@ use crate::apply::{self, ApplyOptions, Mp3Encode, Output};
 use crate::core::{self, Action, Method, PlanOptions, Stats, Target, Track};
 use crate::ffmpeg::Ffmpeg;
 use crate::settings::Settings;
-use crate::update::{self, Release, Version};
+use crate::update::{self, Outcome, Version};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -21,14 +22,61 @@ enum Phase {
     Applying,
 }
 
-/// Where the check for a newer release stands.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum UpdateState {
-    NotChecked,
-    Checking,
-    UpToDate,
-    Available(Release),
+/// Where the check for a newer release stands. `outcome` is what the last finished check found and
+/// stays while the next one runs, so the dialog does not swap its result for a "checking" text.
+#[derive(Clone, Debug)]
+struct UpdateStatus {
+    checking: bool,
+    outcome: Outcome,
+}
+
+/// Where installing the new version stands.
+#[derive(Clone, Debug)]
+enum Install {
+    Idle,
+    Running,
+    /// What went wrong, as text for the user; another try is allowed.
     Failed(String),
+    /// The new version is in place; this is what to start. The UI thread starts it and closes the app.
+    Installed(PathBuf, Vec<OsString>),
+    /// The new version was started and the app is closing (`None`), or it could not be started (a message for the user).
+    Done(Option<String>),
+}
+
+impl Install {
+    /// Whether a new install may start: not while one runs or has finished.
+    fn can_start(&self) -> bool {
+        matches!(self, Install::Idle | Install::Failed(_))
+    }
+
+    /// Whether the install keeps everything else from starting: while it runs, and also once it has finished until the UI
+    /// thread has started the new version (the worker may store `Installed` after that thread has looked this frame).
+    /// After a failed start (`Done(Some(_))`) the app goes on and may do things again.
+    fn blocks_others(&self) -> bool {
+        matches!(self, Install::Running | Install::Installed(..))
+    }
+
+    /// The program and arguments to start when the install has finished; the state goes back to `Idle` then. Any other state is kept.
+    fn take_installed(&mut self) -> Option<(PathBuf, Vec<OsString>)> {
+        match std::mem::replace(self, Install::Idle) {
+            Install::Installed(path, args) => Some((path, args)),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+}
+
+/// Whether the 更新 button is enabled: nothing else is running, removing what the last update left has finished, and an
+/// install may start.
+fn can_install(install: &Install, working: bool, backup_removed: bool) -> bool {
+    !working && backup_removed && install.can_start()
+}
+
+/// Whether the 更新を確認 button is enabled: no check is running and no install is under way.
+fn can_check(checking: bool, install: &Install) -> bool {
+    !checking && !install.blocks_others()
 }
 
 struct Shared {
@@ -76,7 +124,14 @@ pub struct App {
     show_prefs: bool,
     show_about: bool,
     /// Written by the update-check thread, read by the UI.
-    update: Arc<Mutex<UpdateState>>,
+    update: Arc<Mutex<UpdateStatus>>,
+    /// Written by the install thread, read by the UI.
+    install: Arc<Mutex<Install>>,
+    /// Set when the thread that removes what the last update left has finished; an update waits for it.
+    backup_removed: Arc<AtomicBool>,
+    /// Set once the new version is installed: the settings are saved for the last time, so that this process cannot
+    /// overwrite what the new version saves.
+    saving_stopped: bool,
     /// Frame number (`Context::cumulative_frame_nr`) from which the folder picker chosen in the menu may open.
     open_folder_at: Option<u64>,
 }
@@ -437,35 +492,106 @@ impl App {
             density_cache: DensityCache::default(),
             show_prefs: false,
             show_about: false,
-            update: Arc::new(Mutex::new(UpdateState::NotChecked)),
+            update: Arc::new(Mutex::new(UpdateStatus { checking: false, outcome: Outcome::NotChecked })),
+            install: Arc::new(Mutex::new(Install::Idle)),
+            backup_removed: Arc::new(AtomicBool::new(false)),
+            saving_stopped: false,
             open_folder_at: None,
         };
         if app.check_updates {
             app.start_update_check(&cc.egui_ctx);
         }
+        // Done only once the window is up, so that the old version is still there when this one fails to start. It runs on a
+        // thread of its own, because reading a folder on a network drive can take a while.
+        let (removed, ctx) = (app.backup_removed.clone(), cc.egui_ctx.clone());
+        std::thread::spawn(move || {
+            crate::self_update::remove_previous_backup();
+            removed.store(true, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
         app
+    }
+
+    fn installing(&self) -> bool {
+        self.install.lock().unwrap().blocks_others()
+    }
+
+    /// Download and install `release` on a background thread; does nothing unless no install is running or done.
+    fn start_install(&self, ctx: &egui::Context, release: update::Release) {
+        {
+            let mut st = self.install.lock().unwrap();
+            if !st.can_start() {
+                return;
+            }
+            *st = Install::Running;
+        }
+        let (install, sh, ctx) = (self.install.clone(), self.sh.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            // A panic must not leave the state at Running: that would keep the app busy for good.
+            let result = std::panic::catch_unwind(|| -> anyhow::Result<(PathBuf, Vec<OsString>)> {
+                let cur = crate::self_update::current_env()?;
+                let env = cur.env();
+                let target = crate::self_update::install_release(&release, &env, update::download)?;
+                Ok(crate::self_update::launch_command(&env, &target))
+            })
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("予期しないエラーが起きました")));
+            *install.lock().unwrap() = match result {
+                Ok((path, args)) => Install::Installed(path, args),
+                Err(e) => {
+                    let msg = crate::self_update::without_verbatim_prefix(&format!("{e:#}"));
+                    // The dialog may be closed by now, so the failure also goes where it stays visible.
+                    sh.lock().unwrap().log.push(format!("更新できませんでした: {msg}"));
+                    Install::Failed(msg)
+                }
+            };
+            ctx.request_repaint();
+        });
+    }
+
+    /// Once the new version is installed: save the settings for the last time, start it and close this app.
+    fn launch_installed(&mut self, ctx: &egui::Context) {
+        let Some((path, args)) = self.install.lock().unwrap().take_installed() else {
+            return;
+        };
+        if let Err(e) = self.current_settings().save() {
+            self.log(format!("設定を保存できません: {e}"));
+        }
+        let note = match std::process::Command::new(&path).args(&args).spawn() {
+            Ok(_) => {
+                // Only once the new version runs: when it could not be started, this app goes on and keeps saving.
+                self.saving_stopped = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                None
+            }
+            Err(e) => {
+                let note = format!("更新しました。アプリを起動し直してください: {}", crate::self_update::without_verbatim_prefix(&e.to_string()));
+                self.log(note.clone());
+                Some(note)
+            }
+        };
+        *self.install.lock().unwrap() = Install::Done(note);
     }
 
     /// Look for a newer release on a background thread; does nothing while a check is already running.
     fn start_update_check(&self, ctx: &egui::Context) {
         {
             let mut st = self.update.lock().unwrap();
-            if *st == UpdateState::Checking {
+            if st.checking {
                 return;
             }
-            *st = UpdateState::Checking;
+            st.checking = true;
         }
-        let (state, ctx) = (self.update.clone(), ctx.clone());
+        let (status, ctx) = (self.update.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let result = match Version::parse(env!("CARGO_PKG_VERSION")) {
-                None => UpdateState::Failed("現在のバージョンを読み取れません".into()),
-                Some(current) => match update::fetch_latest() {
-                    Ok(r) if update::is_newer(&r.version, &current) => UpdateState::Available(r),
-                    Ok(_) => UpdateState::UpToDate,
-                    Err(e) => UpdateState::Failed(format!("{e:#}")),
-                },
+            let fetched = Version::parse(env!("CARGO_PKG_VERSION"))
+                .map(|current| (current, update::fetch_latest().map_err(|e| format!("{e:#}"))));
+            let mut st = status.lock().unwrap();
+            st.outcome = match fetched {
+                None => Outcome::Failed("現在のバージョンを読み取れません".into()),
+                Some((current, result)) => update::next_outcome(&st.outcome, &current, result),
             };
-            *state.lock().unwrap() = result;
+            st.checking = false;
+            drop(st);
             ctx.request_repaint();
         });
     }
@@ -500,6 +626,9 @@ impl App {
 
     /// Write the settings file when something changed (at most once a second).
     fn autosave(&mut self, ctx: &egui::Context) {
+        if self.saving_stopped {
+            return;
+        }
         let cur = self.current_settings();
         if cur == self.saved {
             return;
@@ -848,8 +977,8 @@ impl App {
                     self.show_about = true;
                 }
             });
-            let available = match &*self.update.lock().unwrap() {
-                UpdateState::Available(r) => Some(r.version),
+            let available = match &self.update.lock().unwrap().outcome {
+                Outcome::Available(r) => Some(r.version),
                 _ => None,
             };
             if let Some(v) = available {
@@ -891,28 +1020,47 @@ impl App {
             let resp = egui::Modal::new(egui::Id::unique("loudnorm-about")).show(ctx, |ui| {
                 ui.set_max_width(460.0);
                 ui.heading("loudnorm");
-                ui.label(format!("現在のバージョン {}", env!("CARGO_PKG_VERSION")));
+                ui.label(format!("現在のバージョン v{}", env!("CARGO_PKG_VERSION")));
                 ui.add_space(8.0);
-                let state = self.update.lock().unwrap().clone();
-                match &state {
-                    UpdateState::NotChecked => {}
-                    UpdateState::Checking => {
-                        ui.label("確認中…");
-                    }
-                    UpdateState::UpToDate => {
+                let status = self.update.lock().unwrap().clone();
+                let install = self.install.lock().unwrap().clone();
+                match &status.outcome {
+                    Outcome::NotChecked => {}
+                    Outcome::UpToDate => {
                         ui.label("最新版です");
                     }
-                    UpdateState::Available(r) => {
-                        ui.label(RichText::new(format!("現在 {} → 最新 {}", env!("CARGO_PKG_VERSION"), r.version)).strong().color(ACCENT));
+                    Outcome::Available(r) => {
+                        ui.label(RichText::new(format!("現在 v{} → 最新 v{}", env!("CARGO_PKG_VERSION"), r.version)).strong().color(ACCENT));
                         ui.hyperlink_to("リリースページを開く", &r.url);
+                        let working = self.sh.lock().unwrap().phase != Phase::Idle;
+                        let enabled = can_install(&install, working, self.backup_removed.load(Ordering::SeqCst));
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(enabled, egui::Button::new("更新")).clicked() {
+                                self.start_install(ctx, r.clone());
+                            }
+                            ui.add_visible(matches!(install, Install::Running), egui::Label::new("更新中…"));
+                        });
                     }
-                    UpdateState::Failed(e) => {
+                    Outcome::Failed(e) => {
                         ui.label(RichText::new(format!("確認できませんでした: {e}")).color(WARN));
                     }
                 }
-                if ui.add_enabled(state != UpdateState::Checking, egui::Button::new("更新を確認")).clicked() {
-                    self.start_update_check(ctx);
+                // Shown whatever the last check found: a new check may have replaced the release this install was for.
+                match &install {
+                    Install::Failed(e) => {
+                        ui.label(RichText::new(format!("更新できませんでした: {e}")).color(WARN));
+                    }
+                    Install::Done(Some(note)) => {
+                        ui.label(RichText::new(note).color(WARN));
+                    }
+                    _ => {}
                 }
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(can_check(status.checking, &install), egui::Button::new("更新を確認")).clicked() {
+                        self.start_update_check(ctx);
+                    }
+                    ui.add_visible(status.checking, egui::Label::new("確認中…"));
+                });
                 ui.add_space(8.0);
                 if ui.button("閉じる").clicked() {
                     ui.close();
@@ -939,6 +1087,7 @@ impl eframe::App for App {
                 self.win_h = r.height().round();
             }
         }
+        self.launch_installed(&ctx);
         self.autosave(&ctx);
         // The picker blocks the UI thread, so open it only after the menu has been painted closed; otherwise the open menu stays frozen on screen.
         // Count painted frames, not ui() calls: a frame may run ui() more than once (request_discard).
@@ -946,7 +1095,8 @@ impl eframe::App for App {
             if ctx.cumulative_frame_nr() >= at {
                 self.open_folder_at = None;
                 // Something may have started in the frame in between (e.g. 解析 was clicked); do not open the picker while busy.
-                if self.sh.lock().unwrap().phase == Phase::Idle {
+                let idle = self.sh.lock().unwrap().phase == Phase::Idle;
+                if idle && !self.installing() {
                     self.pick_folder_and_analyze(&ctx);
                 }
             } else {
@@ -960,7 +1110,10 @@ impl eframe::App for App {
             let s = self.sh.lock().unwrap();
             (s.phase, s.analyzed, s.applied, s.done, s.total)
         };
-        let busy = phase != Phase::Idle;
+        // Analysis or apply running; `busy` also holds while an update installs, so that nothing else starts meanwhile.
+        let working = phase != Phase::Idle;
+        let installing = self.installing();
+        let busy = working || installing;
         if !busy && analyzed {
             let mut s = self.sh.lock().unwrap();
             self.stats = core::plan(&mut s.tracks, &self.po);
@@ -987,7 +1140,7 @@ impl eframe::App for App {
                 if ui.add_enabled(!busy && !self.root.trim().is_empty(), egui::Button::new(RichText::new("解析").strong())).clicked() {
                     self.start_analyze(&ctx);
                 }
-                if busy && ui.button("中止").clicked() {
+                if working && ui.button("中止").clicked() {
                     self.cancel.store(true, Ordering::SeqCst);
                 }
             });
@@ -999,9 +1152,13 @@ impl eframe::App for App {
                     }
                 });
             }
-            if busy {
+            if working {
                 let label = if phase == Phase::Analyzing { "解析中" } else { "適用中" };
                 ui.add(egui::ProgressBar::new(if total > 0 { done as f32 / total as f32 } else { 0.0 }).text(format!("{label} {done} / {total}")));
+            }
+            // The update's dialog may be closed while it downloads, and the rest of the window is disabled meanwhile.
+            if installing {
+                ui.label("更新中…");
             }
             ui.add_space(4.0);
         });
@@ -1229,6 +1386,115 @@ impl eframe::App for App {
                 None if resp.should_close() => self.confirm = false,
                 None => {}
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn installed() -> Install {
+        Install::Installed(PathBuf::from("/apps/loudnorm"), vec![OsString::from("--appimage-extract-and-run")])
+    }
+
+    #[test]
+    fn an_install_can_start_from_idle() {
+        assert!(Install::Idle.can_start());
+    }
+
+    #[test]
+    fn an_install_can_start_again_after_a_failure() {
+        assert!(Install::Failed("x".into()).can_start());
+    }
+
+    #[test]
+    fn an_install_cannot_start_while_running() {
+        assert!(!Install::Running.can_start());
+    }
+
+    #[test]
+    fn an_install_cannot_start_once_installed() {
+        assert!(!installed().can_start());
+    }
+
+    #[test]
+    fn an_install_cannot_start_once_done() {
+        assert!(!Install::Done(None).can_start());
+        assert!(!Install::Done(Some("x".into())).can_start());
+    }
+
+    #[test]
+    fn take_installed_returns_the_path_and_arguments_and_goes_back_to_idle() {
+        let mut st = installed();
+
+        assert_eq!(st.take_installed(), Some((PathBuf::from("/apps/loudnorm"), vec![OsString::from("--appimage-extract-and-run")])));
+        assert!(matches!(st, Install::Idle));
+    }
+
+    #[test]
+    fn take_installed_keeps_every_other_state() {
+        for mut st in [Install::Idle, Install::Running, Install::Failed("x".into()), Install::Done(Some("y".into()))] {
+            let before = format!("{st:?}");
+
+            assert_eq!(st.take_installed(), None, "{before}");
+            assert_eq!(format!("{st:?}"), before);
+        }
+    }
+
+    #[test]
+    fn the_update_button_is_enabled_when_idle_and_the_old_backup_is_gone() {
+        assert!(can_install(&Install::Idle, false, true));
+        assert!(can_install(&Install::Failed("x".into()), false, true));
+    }
+
+    #[test]
+    fn the_update_button_is_disabled_while_analyzing_or_applying() {
+        assert!(!can_install(&Install::Idle, true, true));
+    }
+
+    #[test]
+    fn the_update_button_is_disabled_until_the_old_backup_is_removed() {
+        assert!(!can_install(&Install::Idle, false, false));
+    }
+
+    #[test]
+    fn the_update_button_is_disabled_while_an_install_runs_or_has_finished() {
+        for st in [Install::Running, installed(), Install::Done(None)] {
+            assert!(!can_install(&st, false, true), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn an_install_blocks_other_operations_while_running_or_installed() {
+        for st in [Install::Running, installed()] {
+            assert!(st.blocks_others(), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn an_install_does_not_block_other_operations_when_idle_failed_or_done() {
+        for st in [Install::Idle, Install::Failed("x".into()), Install::Done(None), Install::Done(Some("x".into()))] {
+            assert!(!st.blocks_others(), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn the_check_button_is_enabled_when_nothing_checks_and_no_install_blocks() {
+        for st in [Install::Idle, Install::Failed("x".into()), Install::Done(Some("x".into()))] {
+            assert!(can_check(false, &st), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn the_check_button_is_disabled_while_a_check_runs() {
+        assert!(!can_check(true, &Install::Idle));
+    }
+
+    #[test]
+    fn the_check_button_is_disabled_while_an_install_runs_or_is_installed() {
+        for st in [Install::Running, installed()] {
+            assert!(!can_check(false, &st), "{st:?}");
         }
     }
 }
