@@ -191,13 +191,12 @@ pub fn sha256_from_sums(sums: &str, file: &str) -> Option<[u8; 32]> {
 
 /// The 32 bytes written as 64 hex digits (either case), or `None` for any other text.
 fn decode_sha256(hex: &str) -> Option<[u8; 32]> {
-    let digits = hex.bytes().map(|b| char::from(b).to_digit(16)).collect::<Option<Vec<_>>>()?;
+    let digits: &[u8; 64] = hex.as_bytes().try_into().ok()?;
     let mut out = [0u8; 32];
-    if digits.len() != out.len() * 2 {
-        return None;
-    }
-    for (byte, pair) in out.iter_mut().zip(digits.chunks_exact(2)) {
-        *byte = ((pair[0] << 4) | pair[1]) as u8;
+    for (byte, &[hi, lo]) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
+        let hi = char::from(hi).to_digit(16)?;
+        let lo = char::from(lo).to_digit(16)?;
+        *byte = ((hi << 4) | lo) as u8;
     }
     Some(out)
 }

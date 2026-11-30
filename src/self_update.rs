@@ -23,14 +23,12 @@ pub enum ItemKind {
     Dir,
 }
 
-/// The format of a release file from its name (`.zip` or `.tar.gz`); `None` for anything else.
-pub fn archive_kind(name: &str) -> Option<ArchiveKind> {
-    if name.ends_with(".zip") {
-        Some(ArchiveKind::Zip)
-    } else if name.ends_with(".tar.gz") {
-        Some(ArchiveKind::TarGz)
+/// The format of a release file and the name of its top-level folder (the file name without the extension).
+fn archive_layout(name: &str) -> Option<(ArchiveKind, &str)> {
+    if let Some(top) = name.strip_suffix(".zip") {
+        Some((ArchiveKind::Zip, top))
     } else {
-        None
+        name.strip_suffix(".tar.gz").map(|top| (ArchiveKind::TarGz, top))
     }
 }
 
@@ -98,17 +96,15 @@ enum Content {
 /// The path is taken as it stands in the archive, not through `enclosed_name` and the like, which would quietly drop
 /// a `..` and so hide it from this check.
 fn parts_below_item(path: &[u8], is_dir: bool, top: &str, item: &str) -> Result<Option<Vec<String>>> {
-    let mut parts: Vec<&[u8]> = path.split(|&b| b == b'/').collect();
-    if is_dir && parts.last().is_some_and(|p| p.is_empty()) {
-        parts.pop();
+    let mut parts = path.split(|&b| b == b'/');
+    // Directory entries may end in one slash; any other empty part still fails validation.
+    if is_dir && path.ends_with(b"/") {
+        parts.next_back();
     }
-    let [first, second, rest @ ..] = parts.as_slice() else {
-        return Ok(None);
-    };
-    if *first != top.as_bytes() || *second != item.as_bytes() {
+    if parts.next() != Some(top.as_bytes()) || parts.next() != Some(item.as_bytes()) {
         return Ok(None);
     }
-    rest.iter().map(|part| ordinary_name(part, path)).collect::<Result<Vec<_>>>().map(Some)
+    parts.map(|part| ordinary_name(part, path)).collect::<Result<Vec<_>>>().map(Some)
 }
 
 fn ordinary_name(part: &[u8], path: &[u8]) -> Result<String> {
@@ -139,10 +135,11 @@ fn collect_zip(data: &[u8], top: &str, item: &str) -> Result<Vec<Found>> {
     for i in 0..archive.len() {
         // Entries are told apart by name before any is opened: one outside the item may be one that cannot be opened.
         let name = archive.name_for_index(i).ok_or_else(|| anyhow!("zip の項目を読めません"))?;
-        let name = name.context("zip の項目を読めません")?.into_owned();
+        let name = name.context("zip の項目を読めません")?;
         let Some(rel) = parts_below_item(name.as_bytes(), name.ends_with('/'), top, item)? else {
             continue;
         };
+        let name = name.into_owned();
         let mut file = archive.by_index(i).with_context(|| format!("zip の項目を読めません: {name}"))?;
         if file.is_symlink() {
             bail!("シンボリックリンクは展開できません: {name}");
@@ -237,7 +234,7 @@ fn install(found: &[Found], item: &str, dest: &Path, target: &Path) -> Result<()
     // Removes the folder on every way out, a panic in `write_found` included. After a move the folder is empty; after a
     // failure it holds what was written. If removing it fails there is nothing more to do, and the error to report is
     // the one returned.
-    let staging = Staging(create_staging_dir(dest, item)?);
+    let staging = create_staging_dir(dest, item)?;
     let written = staging.0.join(item);
     write_found(found, &written)?;
     // The look just below and the move are not one step: something that appears at `target` in between is replaced when
@@ -263,12 +260,12 @@ fn staging_name(item: &str, pid: u32, n: u32) -> String {
 }
 
 /// Creates a new empty folder in `dest`, one that did not exist before.
-fn create_staging_dir(dest: &Path, item: &str) -> Result<PathBuf> {
+fn create_staging_dir(dest: &Path, item: &str) -> Result<Staging> {
     let pid = std::process::id();
     for n in 0..100 {
         let staging = dest.join(staging_name(item, pid, n));
         match fs::create_dir(&staging) {
-            Ok(()) => return Ok(staging),
+            Ok(()) => return Ok(Staging(staging)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e).with_context(|| format!("展開用のフォルダを作れません: {}", staging.display())),
         }
@@ -715,14 +712,14 @@ pub fn install_release(release: &crate::update::Release, env: &Env, fetch: impl 
     }
     let asset = crate::update::asset_name(&release.version, env.target_triple)
         .ok_or_else(|| anyhow!("この環境（{}）向けの配布ファイルがありません", env.target_triple))?;
-    let kind = archive_kind(&asset).ok_or_else(|| anyhow!("配布ファイルの形式が分かりません: {asset}"))?;
+    let (kind, top) = archive_layout(&asset).ok_or_else(|| anyhow!("配布ファイルの形式が分かりません: {asset}"))?;
     let asset_url = crate::update::download_url(release, &asset).ok_or_else(|| anyhow!("リリースに {asset} がありません"))?;
     let sums_url = crate::update::download_url(release, SUMS_NAME).ok_or_else(|| anyhow!("リリースに {SUMS_NAME} がありません"))?;
 
     // Tried before downloading, so that a folder that cannot be written to is found without the download. The folder is
     // removed again at once: the downloads take minutes, and one left in that time stays if the app is closed meanwhile.
     let parent = folder_of(&target.path);
-    drop(Staging(create_staging_dir(parent, target.item).map_err(with_write_hint)?));
+    drop(create_staging_dir(parent, target.item).map_err(with_write_hint)?);
 
     let sums = fetch(sums_url).with_context(|| format!("{SUMS_NAME} をダウンロードできません"))?;
     let sums = String::from_utf8(sums).map_err(|_| anyhow!("{SUMS_NAME} を読めません"))?;
@@ -730,19 +727,10 @@ pub fn install_release(release: &crate::update::Release, env: &Env, fetch: impl 
     let data = fetch(asset_url).with_context(|| format!("{asset} をダウンロードできません"))?;
     verify_sha256(&data, &expected)?;
 
-    let work = Staging(create_staging_dir(parent, target.item).map_err(with_write_hint)?);
-    let new = extract_item(&data, kind, archive_top(&asset, kind), target.item, target.kind, &work.0)?;
+    let work = create_staging_dir(parent, target.item).map_err(with_write_hint)?;
+    let new = extract_item(&data, kind, top, target.item, target.kind, &work.0)?;
     swap_into_place(&new, &target.path)?;
     Ok(target)
-}
-
-/// The name of the folder that holds everything in the release file `name`: the name without its extension.
-fn archive_top(name: &str, kind: ArchiveKind) -> &str {
-    let extension = match kind {
-        ArchiveKind::Zip => ".zip",
-        ArchiveKind::TarGz => ".tar.gz",
-    };
-    name.strip_suffix(extension).unwrap_or(name)
 }
 
 #[cfg(test)]
@@ -753,29 +741,27 @@ mod tests {
     use std::io::{Cursor, Write};
 
     #[test]
-    fn archive_kind_is_zip_for_a_zip_name() {
-        let kind = archive_kind("loudnorm-v0.5.0-x86_64-pc-windows-msvc.zip");
+    fn archive_layout_strips_the_zip_extension_from_the_folder_name() {
+        let layout = archive_layout("loudnorm-v0.5.0-x86_64-pc-windows-msvc.zip");
 
-        assert_eq!(kind, Some(ArchiveKind::Zip));
+        assert_eq!(layout, Some((ArchiveKind::Zip, "loudnorm-v0.5.0-x86_64-pc-windows-msvc")));
     }
 
     #[test]
-    fn archive_kind_is_tar_gz_for_a_tar_gz_name() {
-        let kind = archive_kind("loudnorm-v0.5.0-x86_64-unknown-linux-gnu.tar.gz");
+    fn archive_layout_strips_the_full_tar_gz_extension_from_the_folder_name() {
+        let layout = archive_layout("loudnorm-v0.5.0-x86_64-unknown-linux-gnu.tar.gz");
 
-        assert_eq!(kind, Some(ArchiveKind::TarGz));
+        assert_eq!(layout, Some((ArchiveKind::TarGz, "loudnorm-v0.5.0-x86_64-unknown-linux-gnu")));
     }
 
     #[test]
-    fn archive_kind_is_none_for_a_name_that_ends_neither_with_zip_nor_with_tar_gz() {
+    fn archive_layout_is_none_for_a_name_that_ends_neither_with_zip_nor_with_tar_gz() {
         for name in [
             "loudnorm-v0.5.0-x86_64-unknown-linux-gnu.tar",
             "loudnorm-v0.5.0-x86_64-unknown-linux-gnu.tgz",
             "loudnorm-v0.5.0-x86_64-unknown-linux-gnu",
         ] {
-            let kind = archive_kind(name);
-
-            assert_eq!(kind, None, "{name}");
+            assert_eq!(archive_layout(name), None, "{name}");
         }
     }
 
