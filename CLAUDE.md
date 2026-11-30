@@ -92,7 +92,7 @@
 - 「ヘルプ」→「バージョン情報…」の「更新」で、動いているアプリ自身を新しいリリースに置き換える（Windows は exe、Linux は `$APPIMAGE` の AppImage、macOS は `.app` 全体）。
   - 旧版は同じフォルダの `.<名前>.old`（例: `.loudnorm.exe.old`）へ名前を変えて退避してから、新しい版を置く（Windows では動いている exe を消せないため）。
   - 退避した旧版は次の起動時に消す。
-    - 消し終わるまで「更新」は押せない。
+    - 消す処理が終わるまで「更新」は押せない（消せなかったときも、終わった後は押せる。残った旧版は次の更新で消し、消せなければ別の名前へ移す）。
   - Linux で AppImage から起動していないとき、Windows で exe が一時フォルダの下にあるとき（zip を展開せずに開いたとき）、macOS で `.app` の中から起動していないときや App Translocation の下（パスに `AppTranslocation` を含む）で動いているときは更新しない。
 - ダウンロードするのは、この target の配布ファイル（`loudnorm-v<version>-<target>.{zip,tar.gz}`）と `SHA256SUMS.txt` だけにする。
   - URL は `https://github.com/htsign/loudnorm/releases/download/v<version>/<ファイル名>` と一致するものに限る。

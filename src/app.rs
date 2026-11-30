@@ -48,6 +48,13 @@ impl Install {
         matches!(self, Install::Idle | Install::Failed(_))
     }
 
+    /// Whether the install keeps everything else from starting: while it runs, and also once it has finished until the UI
+    /// thread has started the new version (the worker may store `Installed` after that thread has looked this frame).
+    /// After a failed start (`Done(Some(_))`) the app goes on and may do things again.
+    fn blocks_others(&self) -> bool {
+        matches!(self, Install::Running | Install::Installed(_))
+    }
+
     /// The path to start when the install has finished; the state goes back to `Idle` then. Any other state is kept.
     fn take_installed(&mut self) -> Option<PathBuf> {
         match std::mem::replace(self, Install::Idle) {
@@ -64,6 +71,11 @@ impl Install {
 /// install may start.
 fn can_install(install: &Install, working: bool, backup_removed: bool) -> bool {
     !working && backup_removed && install.can_start()
+}
+
+/// Whether the 更新を確認 button is enabled: no check is running and no install is under way.
+fn can_check(checking: bool, install: &Install) -> bool {
+    !checking && !install.blocks_others()
 }
 
 struct Shared {
@@ -500,7 +512,7 @@ impl App {
     }
 
     fn installing(&self) -> bool {
-        matches!(*self.install.lock().unwrap(), Install::Running)
+        self.install.lock().unwrap().blocks_others()
     }
 
     /// Download and install `release` on a background thread; does nothing unless no install is running or done.
@@ -1043,7 +1055,7 @@ impl App {
                     _ => {}
                 }
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!status.checking, egui::Button::new("更新を確認")).clicked() {
+                    if ui.add_enabled(can_check(status.checking, &install), egui::Button::new("更新を確認")).clicked() {
                         self.start_update_check(ctx);
                     }
                     ui.add_visible(status.checking, egui::Label::new("確認中…"));
@@ -1449,6 +1461,39 @@ mod tests {
     fn the_update_button_is_disabled_while_an_install_runs_or_has_finished() {
         for st in [Install::Running, installed(), Install::Done(None)] {
             assert!(!can_install(&st, false, true), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn an_install_blocks_other_operations_while_running_or_installed() {
+        for st in [Install::Running, installed()] {
+            assert!(st.blocks_others(), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn an_install_does_not_block_other_operations_when_idle_failed_or_done() {
+        for st in [Install::Idle, Install::Failed("x".into()), Install::Done(None), Install::Done(Some("x".into()))] {
+            assert!(!st.blocks_others(), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn the_check_button_is_enabled_when_nothing_checks_and_no_install_blocks() {
+        for st in [Install::Idle, Install::Failed("x".into()), Install::Done(Some("x".into()))] {
+            assert!(can_check(false, &st), "{st:?}");
+        }
+    }
+
+    #[test]
+    fn the_check_button_is_disabled_while_a_check_runs() {
+        assert!(!can_check(true, &Install::Idle));
+    }
+
+    #[test]
+    fn the_check_button_is_disabled_while_an_install_runs_or_is_installed() {
+        for st in [Install::Running, installed()] {
+            assert!(!can_check(false, &st), "{st:?}");
         }
     }
 }

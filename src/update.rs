@@ -227,7 +227,7 @@ pub fn next_outcome(prev: &Outcome, current: &Version, result: Result<Release, S
 /// Asks GitHub for the latest release. Blocks until the answer arrives or the request times out, so
 /// call it off the UI thread.
 pub fn fetch_latest() -> Result<Release> {
-    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(REQUEST_TIMEOUT)).build().into();
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(REQUEST_TIMEOUT)).https_only(true).build().into();
     let mut resp = agent
         .get(LATEST_RELEASE_URL)
         .header("Accept", "application/vnd.github+json")
