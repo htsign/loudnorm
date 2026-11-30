@@ -22,6 +22,10 @@
 
 ## バージョンとリリース
 
+- ブランチは `main`（リリース済みの状態）と `develop`（次のリリースの統合先）の 2 本。
+  - 通常の作業は `develop` から切ったブランチで行い、プルリクエストは `develop` に向ける。
+  - リリースは `develop` → `main` のプルリクエストで行い、「Create a merge commit」でマージする（squash / rebase にすると `develop` 側のプルリクエストがリリースノートに載らず、`develop` と `main` の履歴もずれる）。このプルリクエストには `release` ラベルを付ける（`.github/release.yml` でリリースノートから除外される）。
+  - リリース済みの版の緊急修正だけは `main` から切ったブランチで行い、`main` に向けて出す。リリース後に `main` を `develop` にマージして戻す。
 - 変更のたびに `Cargo.toml` の `version` を上げ、`Cargo.lock` も更新する（CI は `--locked` でビルドする）。
   - バグ修正などの軽微な変更: パッチ（3 桁目）
   - 機能追加: マイナー（2 桁目。3 桁目は 0 に戻す）
@@ -31,7 +35,8 @@
     - 例: `main` が 0.4.0 のとき、アイコンの調整 → 0.4.1、配布形式の変更 → 0.4.2、自己更新の追加 → 0.5.0。リリースは 0.5.0 だが、0.4.x を経た上でのマイナー更新として扱う。
     - 理由: 版の数字から変更の数が分かるようにするため（0.5.2 なら、0.5.0 の後に修正が 2 件あったと分かる）。
   - CI やドキュメントだけの変更では上げなくてよい。
-- `main` に push され、その版のリリースがまだなければ `release.yml` が全プラットフォームをビルドして `v<version>` を Releases に登録する。
+  - CI はプルリクエストのマージ結果の版を向き先のブランチの版と比べ、同じなら警告、下がっていればエラーにする。`develop` → `main` で同じならエラーにする。
+- `main` に push され、その版のリリースがまだなければ `release.yml` が全プラットフォームをビルドして `v<version>` を Releases に登録する。`develop` → `main` のプルリクエストでは、マージ時に出るリリースノートの下書きを CI のジョブサマリーに出す。
 - 配布対象は最低限 Windows x64 と Linux x64。加えて Windows ARM64、Linux ARM64、macOS（Intel / Apple シリコン）も出す。Linux は cargo-zigbuild で glibc 2.17 を下限にリンクし、ランナーの Ubuntu の版に依存させない（CI で必要な glibc の版を検査する）。
 - 配布形式は OS ごとに決まっている（ファイル名は `loudnorm-v<version>-<target>.<拡張子>`）。
   - Windows: exe と README の zip。
@@ -42,7 +47,7 @@
     - tar にビルド機の所有者情報は入れず、項目を名前順に並べる（`--owner=0 --group=0 --numeric-owner --sort=name`）。
     - appimagetool と AppImage のランタイムは版を固定し、ダウンロードの sha256 を `build.yml` のマトリクスに書いて検証する。上げるときは両方更新する。
     - ランタイムは静的リンクで、glibc の下限を上げず、libfuse2 も要らない。
-- 作業はブランチで行う。`main` 以外への push でも `ci.yml` が同じビルドとテストを全プラットフォームで実行する。
+- `main` 以外への push でも `ci.yml` が同じビルドとテストを全プラットフォームで実行する。ただし `src/`、`Cargo.toml`、`Cargo.lock`、`.github/workflows/build.yml` のどれも変わらない push（CI やドキュメントだけの変更）では実行しない。
 - プルリクエストは、変更内容を表す適切なタイトルだけを付け、本文は空のまま作成する。
 
 ## 実装方針

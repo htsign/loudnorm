@@ -162,7 +162,9 @@ loudnorm --cli <フォルダ> [--method reencode|lossless|tags] [--tol 1.0] [--m
 
 ## バージョンとリリース
 
-バージョンは `Cargo.toml` の `version` で管理し、変更のたびに次の基準で上げます（`Cargo.lock` も一緒に更新）。
+開発は `develop` ブランチに集め、`develop` を `main` にマージしたときにまとめてリリースします。`main` は常にリリース済みの状態です。
+
+バージョンは `Cargo.toml` の `version` で管理し、`develop` に入れるプルリクエストごとに、変更の種類に応じて次の基準で上げます（`Cargo.lock` も一緒に更新）。`develop` の版がすでにリリース（`main`）より上がっていても重ねて上げるため、1 回のリリースの間に何度か上がることがあります。
 
 | 変更 | 上げる桁 | 例 |
 |---|---|---|
@@ -185,4 +187,4 @@ loudnorm --cli <フォルダ> [--method reencode|lossless|tags] [--tol 1.0] [--m
 
 Linux の `loudnorm.AppImage` は `packaging/linux/make-appimage.sh`、macOS の `loudnorm.app` は `packaging/macos/Info.plist` と `assets/icon.icns` から、GitHub Actions が作ります。
 
-`main` 以外のブランチへの push でも同じビルドとテストが走ります（リリースはしません）。プルリクエストでは、バージョンが上がっていなければ警告します。
+`main` 以外のブランチへの push でも、`src/`、`Cargo.toml`、`Cargo.lock`、ビルドの定義（`.github/workflows/build.yml`）のいずれかが変わっていれば同じビルドとテストが走ります（リリースはしません）。プルリクエストでは、マージ後のバージョンを向き先のブランチと比べ、同じなら警告、下がっていればエラーにします。`develop` から `main` へのプルリクエストでは、同じ場合もエラーにし、マージで公開されるリリースノートの下書きをジョブサマリーに出します。
