@@ -94,6 +94,9 @@
   - 退避した旧版は次の起動時に消す。
     - 消す処理が終わるまで「更新」は押せない（消せなかったときも、終わった後は押せる。残った旧版は次の更新で消し、消せなければ別の名前へ移す）。
   - Linux で AppImage から起動していないとき、Windows で exe が一時フォルダの下にあるとき（zip を展開せずに開いたとき）、macOS で `.app` の中から起動していないときや App Translocation の下（パスに `AppTranslocation` を含む）で動いているときは更新しない。
+- 更新後に新しい版を起動するときは、起動方法を引き継ぐ。
+  - Linux で AppImage を展開して動かしている（`APPDIR` の最後の名前が `appimage_extracted_` で始まる）ときだけ、`--appimage-extract-and-run` を付ける。
+  - ランタイムはこの引数を取り除いてからアプリを起動するため、アプリは `APPDIR` で見分ける。
 - ダウンロードするのは、この target の配布ファイル（`loudnorm-v<version>-<target>.{zip,tar.gz}`）と `SHA256SUMS.txt` だけにする。
   - URL は `https://github.com/htsign/loudnorm/releases/download/v<version>/<ファイル名>` と一致するものに限る。
   - 配布ファイルは `SHA256SUMS.txt` の SHA-256 と照合してから使う。

@@ -1,5 +1,6 @@
 //! egui front end.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,7 +38,7 @@ enum Install {
     /// What went wrong, as text for the user; another try is allowed.
     Failed(String),
     /// The new version is in place; this is what to start. The UI thread starts it and closes the app.
-    Installed(PathBuf),
+    Installed(PathBuf, Vec<OsString>),
     /// The new version was started and the app is closing (`None`), or it could not be started (a message for the user).
     Done(Option<String>),
 }
@@ -52,13 +53,13 @@ impl Install {
     /// thread has started the new version (the worker may store `Installed` after that thread has looked this frame).
     /// After a failed start (`Done(Some(_))`) the app goes on and may do things again.
     fn blocks_others(&self) -> bool {
-        matches!(self, Install::Running | Install::Installed(_))
+        matches!(self, Install::Running | Install::Installed(..))
     }
 
-    /// The path to start when the install has finished; the state goes back to `Idle` then. Any other state is kept.
-    fn take_installed(&mut self) -> Option<PathBuf> {
+    /// The program and arguments to start when the install has finished; the state goes back to `Idle` then. Any other state is kept.
+    fn take_installed(&mut self) -> Option<(PathBuf, Vec<OsString>)> {
         match std::mem::replace(self, Install::Idle) {
-            Install::Installed(path) => Some(path),
+            Install::Installed(path, args) => Some((path, args)),
             other => {
                 *self = other;
                 None
@@ -527,15 +528,15 @@ impl App {
         let (install, sh, ctx) = (self.install.clone(), self.sh.clone(), ctx.clone());
         std::thread::spawn(move || {
             // A panic must not leave the state at Running: that would keep the app busy for good.
-            let result = std::panic::catch_unwind(|| -> anyhow::Result<PathBuf> {
+            let result = std::panic::catch_unwind(|| -> anyhow::Result<(PathBuf, Vec<OsString>)> {
                 let cur = crate::self_update::current_env()?;
                 let env = cur.env();
                 let target = crate::self_update::install_release(&release, &env, update::download)?;
-                Ok(crate::self_update::launch_path(&env, &target))
+                Ok(crate::self_update::launch_command(&env, &target))
             })
             .unwrap_or_else(|_| Err(anyhow::anyhow!("予期しないエラーが起きました")));
             *install.lock().unwrap() = match result {
-                Ok(path) => Install::Installed(path),
+                Ok((path, args)) => Install::Installed(path, args),
                 Err(e) => {
                     let msg = crate::self_update::without_verbatim_prefix(&format!("{e:#}"));
                     // The dialog may be closed by now, so the failure also goes where it stays visible.
@@ -549,13 +550,13 @@ impl App {
 
     /// Once the new version is installed: save the settings for the last time, start it and close this app.
     fn launch_installed(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.install.lock().unwrap().take_installed() else {
+        let Some((path, args)) = self.install.lock().unwrap().take_installed() else {
             return;
         };
         if let Err(e) = self.current_settings().save() {
             self.log(format!("設定を保存できません: {e}"));
         }
-        let note = match std::process::Command::new(&path).spawn() {
+        let note = match std::process::Command::new(&path).args(&args).spawn() {
             Ok(_) => {
                 // Only once the new version runs: when it could not be started, this app goes on and keeps saving.
                 self.saving_stopped = true;
@@ -1394,7 +1395,7 @@ mod tests {
     use super::*;
 
     fn installed() -> Install {
-        Install::Installed(PathBuf::from("/apps/loudnorm"))
+        Install::Installed(PathBuf::from("/apps/loudnorm"), vec![OsString::from("--appimage-extract-and-run")])
     }
 
     #[test]
@@ -1424,10 +1425,10 @@ mod tests {
     }
 
     #[test]
-    fn take_installed_returns_the_path_and_goes_back_to_idle() {
+    fn take_installed_returns_the_path_and_arguments_and_goes_back_to_idle() {
         let mut st = installed();
 
-        assert_eq!(st.take_installed(), Some(PathBuf::from("/apps/loudnorm")));
+        assert_eq!(st.take_installed(), Some((PathBuf::from("/apps/loudnorm"), vec![OsString::from("--appimage-extract-and-run")])));
         assert!(matches!(st, Install::Idle));
     }
 

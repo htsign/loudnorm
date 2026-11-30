@@ -358,12 +358,23 @@ pub fn resolve_target(os: Os, current_exe: &Path, appimage: Option<&OsStr>, appd
 /// What to start to run the app that replaced `target`: the replaced file itself, except on macOS, where it is the
 /// executable inside the `.app` bundle, and on Windows, where it is the exe as the app was started (`target.path` is
 /// resolved to the `\\?\` form, which the new process would take for its own path and show to the user).
-pub fn launch_path(env: &Env, target: &Target) -> PathBuf {
+fn launch_path(env: &Env, target: &Target) -> PathBuf {
     match env.os {
         Os::Windows => env.current_exe_unresolved.to_path_buf(),
         Os::Linux => target.path.clone(),
         Os::Mac => target.path.join("Contents").join("MacOS").join(MAC_EXECUTABLE),
     }
+}
+
+/// The program and arguments to start the app that replaced `target` (the program is `launch_path`). On Linux, when the
+/// running AppImage was extracted instead of mounted (`--appimage-extract-and-run`, for a machine without FUSE), the
+/// new one must be extracted as well; the AppImage runtime removes that argument before it starts the app, so the app
+/// finds out from `APPDIR`, which the runtime sets to `<temp>/appimage_extracted_<hash>` (a mount is `<temp>/.mount_*`).
+pub fn launch_command(env: &Env, target: &Target) -> (PathBuf, Vec<OsString>) {
+    let extracted = env.os == Os::Linux
+        && env.appdir.and_then(|dir| Path::new(dir).file_name()).is_some_and(|name| name.as_encoded_bytes().starts_with(b"appimage_extracted_"));
+    let args = if extracted { vec![OsString::from("--appimage-extract-and-run")] } else { Vec::new() };
+    (launch_path(env, target), args)
 }
 
 /// `CFBundleExecutable` in `packaging/macos/Info.plist`.
@@ -1672,6 +1683,64 @@ mod tests {
         let target = Target { path: bundle.clone(), item: "loudnorm.app", kind: ItemKind::Dir };
 
         assert_eq!(launch_path(&env, &target), exe);
+    }
+
+    #[test]
+    fn launch_command_on_linux_runs_the_appimage_extracted_again_when_it_runs_extracted() {
+        let path = abs("/home/u/apps").join("loudnorm.AppImage");
+        let temp = abs("/tmp");
+        let appdir = temp.join("appimage_extracted_0123456789abcdef0123456789abcdef");
+        let extracted_exe = appdir.join("usr").join("bin").join("loudnorm");
+        let env = Env { appdir: Some(appdir.as_os_str()), ..env(Os::Linux, LINUX_TRIPLE, &extracted_exe, &temp) };
+        let target = Target { path: path.clone(), item: "loudnorm.AppImage", kind: ItemKind::File };
+
+        let (program, args) = launch_command(&env, &target);
+
+        assert_eq!(program, path);
+        assert_eq!(args, vec![OsString::from("--appimage-extract-and-run")]);
+    }
+
+    #[test]
+    fn launch_command_on_linux_takes_no_arguments_when_the_appimage_is_mounted() {
+        let path = abs("/home/u/apps").join("loudnorm.AppImage");
+        let temp = abs("/tmp");
+        let appdir = temp.join(".mount_loudnoXXXXXX");
+        let mounted_exe = appdir.join("usr").join("bin").join("loudnorm");
+        let env = Env { appdir: Some(appdir.as_os_str()), ..env(Os::Linux, LINUX_TRIPLE, &mounted_exe, &temp) };
+        let target = Target { path: path.clone(), item: "loudnorm.AppImage", kind: ItemKind::File };
+
+        let (program, args) = launch_command(&env, &target);
+
+        assert_eq!(program, path);
+        assert_eq!(args, Vec::<OsString>::new());
+    }
+
+    #[test]
+    fn launch_command_on_windows_takes_no_arguments() {
+        let unresolved = abs("/Users/u/apps").join("loudnorm.exe");
+        let verbatim = PathBuf::from(r"\\?\C:\Users\u\apps\loudnorm.exe");
+        let temp = abs("/Users/u/systemp");
+        let env = Env { current_exe_unresolved: &unresolved, ..env(Os::Windows, WINDOWS_TRIPLE, &verbatim, &temp) };
+        let target = Target { path: verbatim.clone(), item: "loudnorm.exe", kind: ItemKind::File };
+
+        let (program, args) = launch_command(&env, &target);
+
+        assert_eq!(program, unresolved);
+        assert_eq!(args, Vec::<OsString>::new());
+    }
+
+    #[test]
+    fn launch_command_on_macos_takes_no_arguments() {
+        let bundle = abs("/Applications").join("loudnorm.app");
+        let exe = exe_in_bundle(&bundle);
+        let temp = abs("/tmp");
+        let env = env(Os::Mac, "aarch64-apple-darwin", &exe, &temp);
+        let target = Target { path: bundle.clone(), item: "loudnorm.app", kind: ItemKind::Dir };
+
+        let (program, args) = launch_command(&env, &target);
+
+        assert_eq!(program, exe);
+        assert_eq!(args, Vec::<OsString>::new());
     }
 
     #[test]
