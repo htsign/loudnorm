@@ -18,6 +18,43 @@
 
 対応形式: MP3 / FLAC / M4A（AAC・ALAC）/ Ogg Vorbis / Opus / WAV
 
+## インストールと起動
+
+GitHub Releases の配布ファイルから、お使いの OS と CPU に合うものをダウンロードします（ファイル名は下の「バージョンとリリース」の表）。インストーラーはありません。
+
+### Windows
+
+zip を展開し、`loudnorm.exe` を実行します。フォルダごと好きな場所に置けます。
+
+### macOS
+
+zip を展開すると `loudnorm.app` が入っています。「アプリケーション」などへ置いて開きます。Intel Mac は `x86_64-apple-darwin`、Apple シリコンは `aarch64-apple-darwin` です。
+
+Developer ID での署名と公証はしていない（ad-hoc 署名のみ）ため、初回は macOS が開くのをブロックします。次のどちらかで開けます。
+
+- 一度開こうとしたあと、「システム設定」→「プライバシーとセキュリティ」を下へスクロールし、「このまま開く」を押して確認する
+- ターミナルで隔離属性を外す: `xattr -dr com.apple.quarantine /Applications/loudnorm.app`（パスはアプリを置いた場所に合わせる）
+
+### Linux
+
+tar.gz を展開すると、フォルダ `loudnorm-v<version>-<target>/` が作られ、中に AppImage（`loudnorm.AppImage`）と README が入っています。AppImage には実行権限が付いているので、そのまま起動できます。
+
+```
+tar --extract --file loudnorm-v<version>-x86_64-unknown-linux-gnu.tar.gz
+cd loudnorm-v<version>-x86_64-unknown-linux-gnu
+./loudnorm.AppImage
+```
+
+- glibc 2.17 以降が必要です。
+- AppImage は FUSE（`fusermount`（または `fusermount3`）とカーネルの fuse モジュール）で自分自身をマウントして動きます。多くのディストリビューションに入っています。
+  - この AppImage のランタイムは静的リンクなので、`libfuse2` は要りません。
+- FUSE が使えない環境では、展開して動かせます。
+  - `./loudnorm.AppImage --appimage-extract-and-run`（環境変数 `APPIMAGE_EXTRACT_AND_RUN=1` でも可）
+  - または `./loudnorm.AppImage --appimage-extract` で `squashfs-root/` に展開し、`squashfs-root/AppRun` を実行
+    - この場合、ffmpeg は `squashfs-root/usr/bin/` を「exe と同じフォルダ」として探します。
+- X11 / Wayland / OpenGL などのライブラリは同梱せず、システムのものを使います。
+- ランチャーやファイルマネージャーのアイコン、Wayland でのウィンドウアイコンは `.desktop` から決まります。AppImage は `.desktop` を持っていますが、メニューへ登録するには AppImageLauncher や appimaged などのデスクトップ統合ツールを使ってください。
+
 ## ビルド（Windows）
 
 ```
@@ -29,13 +66,15 @@ cargo build --release
 ## 実行に必要なもの
 
 - **ffmpeg と ffprobe**（再エンコードと、Opus など一部形式の解析に使用）
-  - PATH 上、exe と同じフォルダ、または「設定」→「環境設定…」で指定した場所から探します。
+  - PATH 上、exe と同じフォルダ（AppImage では AppImage のあるフォルダ）、または「設定」→「環境設定…」で指定した場所から探します。
+    - exe と同じフォルダを探すのは Windows と Linux です。
+    - macOS では、PATH の後に Homebrew の場所（`/opt/homebrew/bin`、`/usr/local/bin`）も探します。
   - MP3 の再エンコードには libmp3lame、Vorbis には libvorbis を含むビルドが必要です（起動時に検出し、ない場合はその形式だけ失敗します）。
 - 解析は MP3・FLAC・AAC-LC・ALAC・Vorbis・WAV なら ffmpeg なしでも動きます（Opus と HE-AAC は ffmpeg が必要）。ffmpeg なしで適用できるのは「無劣化を優先」の MP3 と「ReplayGain タグだけ」です。
 
 ## 使い方
 
-1. 「選択…」（または「ファイル」→「フォルダを開く…」）でフォルダを選ぶ（exe にフォルダをドロップして起動しても可）。自動で解析します。
+1. 「選択…」（または「ファイル」→「フォルダを開く…」）でフォルダを選ぶ（Windows と Linux では、実行ファイルにフォルダをドロップして起動しても可）。自動で解析します。
 2. 中央値・分布・各曲の補正量を確認する。**この時点ではファイルは変更されません。**
 3. 方法・許容幅・出力先を決めて「N 曲に適用…」→「実行」。
 4. 結果を確かめるときは再解析してください（適用後は二重適用を防ぐため、再解析するまで適用できません）。
@@ -49,17 +88,46 @@ cargo build --release
 
 画面の設定（ffmpeg の場所、方法、許容幅、ピーク上限、再エンコード設定、並列数、真のピーク、出力、更新日時の保持、起動時の更新確認、最後に解析したフォルダ、ウィンドウの大きさと最大化、グラフの表示、一覧の列幅）は、変更するたびに INI ファイルへ保存され、次回起動時に読み込まれます。
 
-- 既定の場所: `%APPDATA%\loudnorm\settings.ini`
-- exe と同じフォルダに `settings.ini` を置くと、そちらを使います（持ち運び用）。
+- 既定の場所:
+  - Windows: `%APPDATA%\loudnorm\settings.ini`
+  - Linux / macOS: `$XDG_CONFIG_HOME/loudnorm/settings.ini`（`XDG_CONFIG_HOME` が未設定なら `~/.config/loudnorm/settings.ini`）
+- 持ち運び用（ポータブル化）:
+  - Windows の場合は、`loudnorm.exe` と同じフォルダに `settings.ini` を置くとポータブル化できます。
+  - Linux の場合は、`loudnorm.AppImage` を一度 `--appimage-portable-config` を付けて実行するとポータブル化できます。
 - 手で編集しても構いません。読めない値は既定値に戻し、ログに表示します。
 
-## 更新の確認
+## 更新
+
+### 更新の確認
 
 起動時に GitHub（`api.github.com`）へ最新のリリースを問い合わせ、新しいバージョンがあればメニューバーの右端に「新しいバージョン vX.Y.Z があります」と表示します。クリックすると「バージョン情報」が開き、現在のバージョンと最新のバージョン、リリースページへのリンクを確認できます。
 
-- 起動時の確認は既定でオンです。「設定」→「環境設定…」の「起動時に更新を確認する」で切り替えられます（設定ファイルでは `[update]` の `check_on_startup`）。オフのときは通信しません。
+- 起動時の確認は既定でオンです。「設定」→「環境設定…」の「起動時に更新を確認する」で切り替えられます（設定ファイルでは `[update]` の `check_on_startup`）。
+  - オフのときは起動時には通信しません（下の「更新を確認」と「更新」を押したときは通信します）。
 - 「ヘルプ」→「バージョン情報…」の「更新を確認」で、いつでも手動で確認できます。
 - 確認のリクエストには、アプリ名とバージョン（User-Agent）が含まれます。確認できなかったとき（オフライン等）も、ほかの操作には影響しません。
+
+### 新しいバージョンへの更新
+
+新しいバージョンがあるときは、「バージョン情報」の「更新」を押すと、お使いの OS と CPU 向けの配布ファイルと `SHA256SUMS.txt` を GitHub からダウンロードし、SHA-256 が一致することを確かめてから今のアプリを置き換えます。置き換えが終わると新しいバージョンが起動し、今のアプリは閉じます。設定は新しいバージョンを起動する前に保存され、そのまま引き継がれます。
+
+| OS | 置き換えるもの |
+|---|---|
+| Windows | 起動している `loudnorm.exe` |
+| macOS | `loudnorm.app`（中身ごと） |
+| Linux | 起動している AppImage（`loudnorm.AppImage`） |
+
+- 解析中・適用中は押せません。
+- 古いバージョンは同じフォルダに `.<名前>.old`（例: `.loudnorm.exe.old`）として退避し、次の起動時に消します。
+- アプリのあるフォルダに書き込めないと更新できません（Windows の `Program Files` など）。
+  - 書き込める場所に置いてください。
+- Windows では、zip を展開せずに開いたまま `loudnorm.exe` を起動していると更新できません。
+  - zip を展開し、展開したフォルダから起動してください。
+- Linux では、AppImage から起動していないとき（`squashfs-root/AppRun` を直接実行したときなど）は更新できません。
+
+### 通信
+
+更新の確認と更新では GitHub に接続します。通信は HTTPS だけで、プロキシは環境変数（`HTTPS_PROXY` など）で指定したものだけを使います（OS のプロキシ設定は読みません）。
 
 ## 調整方法
 
@@ -96,7 +164,7 @@ loudnorm --cli <フォルダ> [--method reencode|lossless|tags] [--tol 1.0] [--m
 
 開発は `develop` ブランチに集め、`develop` を `main` にマージしたときにまとめてリリースします。`main` は常にリリース済みの状態です。
 
-バージョンは `Cargo.toml` の `version` で管理し、直近のリリースからの変更に応じて次の基準で上げます（`Cargo.lock` も一緒に更新）。1 回のリリースに複数の変更が入るときは、そのうち最も大きい桁を 1 回だけ上げます。
+バージョンは `Cargo.toml` の `version` で管理し、`develop` に入れるプルリクエストごとに、変更の種類に応じて次の基準で上げます（`Cargo.lock` も一緒に更新）。`develop` の版がすでにリリース（`main`）より上がっていても重ねて上げるため、1 回のリリースの間に何度か上がることがあります。
 
 | 変更 | 上げる桁 | 例 |
 |---|---|---|
@@ -110,13 +178,13 @@ loudnorm --cli <フォルダ> [--method reencode|lossless|tags] [--tol 1.0] [--m
 |---|---|
 | `loudnorm-v<version>-x86_64-pc-windows-msvc.zip` | Windows x64 |
 | `loudnorm-v<version>-aarch64-pc-windows-msvc.zip` | Windows ARM64 |
-| `loudnorm-v<version>-x86_64-unknown-linux-gnu.tar.gz` | Linux x64（glibc 2.17 以降） |
-| `loudnorm-v<version>-aarch64-unknown-linux-gnu.tar.gz` | Linux ARM64（glibc 2.17 以降） |
-| `loudnorm-v<version>-x86_64-apple-darwin.tar.gz` | macOS Intel |
-| `loudnorm-v<version>-aarch64-apple-darwin.tar.gz` | macOS Apple シリコン |
+| `loudnorm-v<version>-x86_64-unknown-linux-gnu.tar.gz` | Linux x64（`loudnorm.AppImage` と README。glibc 2.17 以降） |
+| `loudnorm-v<version>-aarch64-unknown-linux-gnu.tar.gz` | Linux ARM64（同上） |
+| `loudnorm-v<version>-x86_64-apple-darwin.zip` | macOS Intel（`loudnorm.app` と README） |
+| `loudnorm-v<version>-aarch64-apple-darwin.zip` | macOS Apple シリコン（同上） |
 | `loudnorm-v<version>-src.tar.gz` / `-src.zip` | ソース |
 | `SHA256SUMS.txt` | 上記のチェックサム |
 
-macOS 版は署名していないため、初回はダウンロードしたファイルの隔離属性を外す（`xattr -d com.apple.quarantine loudnorm`）か、Finder の右クリックから開いてください。
+Linux の `loudnorm.AppImage` は `packaging/linux/make-appimage.sh`、macOS の `loudnorm.app` は `packaging/macos/Info.plist` と `assets/icon.icns` から、GitHub Actions が作ります。
 
-`main` 以外のブランチへの push でも、`src/`、`Cargo.toml`、`Cargo.lock`、ビルドの定義（`.github/workflows/build.yml`）のいずれかが変わっていれば同じビルドとテストが走ります（リリースはしません）。プルリクエストでは、マージ後のバージョンを直近のリリース（`main`）と比べ、同じなら警告、下がっていればエラーにします。`develop` から `main` へのプルリクエストでは、同じ場合もエラーにし、マージで公開されるリリースノートの下書きをジョブサマリーに出します。
+`main` 以外のブランチへの push でも、`src/`、`Cargo.toml`、`Cargo.lock`、ビルドの定義（`.github/workflows/build.yml`）のいずれかが変わっていれば同じビルドとテストが走ります（リリースはしません）。プルリクエストでは、マージ後のバージョンを向き先のブランチと比べ、同じなら警告、下がっていればエラーにします。`develop` から `main` へのプルリクエストでは、同じ場合もエラーにし、マージで公開されるリリースノートの下書きをジョブサマリーに出します。

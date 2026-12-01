@@ -13,7 +13,12 @@
 | `src/lossless.rs` | 無劣化の補正（MP3 global_gain、Opus ヘッダゲイン）と MP3 のタグ位置の判定 |
 | `src/ffmpeg.rs` | ffmpeg / ffprobe の検出と実行 |
 | `src/settings.rs` | 設定ファイル（INI）の読み書き |
-| `src/update.rs` | 更新の確認（GitHub Releases の最新版の取得と版の比較） |
+| `src/update.rs` | 更新の確認（GitHub Releases の最新版の取得と版の比較）と、配布ファイルの名前・URL・SHA-256 の特定とダウンロード |
+| `src/self_update.rs` | 自己更新（置き換える対象の特定、SHA-256 の照合、アプリの取り出し、差し替え、退避した旧版の片付け） |
+| `build.rs` | ビルド対象の target triple を `LOUDNORM_TARGET` として渡す（自己更新が配布ファイルを選ぶため）。Windows で exe にアイコン（`assets/icon.ico`）を埋め込む |
+| `assets/` | アイコン（SVG 原画、.ico / .icns / .png） |
+| `tools/make_icons/` | アイコンを SVG から作り直す Rust 製ツール（resvg）。本体のビルドには含まれず、独自の `Cargo.toml` / `Cargo.lock` を持つ |
+| `packaging/` | 配布物の素材（Linux の `.desktop` と AppImage を作る `make-appimage.sh`、macOS の `Info.plist` の雛形） |
 
 ## バージョンとリリース
 
@@ -21,15 +26,27 @@
   - 通常の作業は `develop` から切ったブランチで行い、プルリクエストは `develop` に向ける。
   - リリースは `develop` → `main` のプルリクエストで行い、「Create a merge commit」でマージする（squash / rebase にすると `develop` 側のプルリクエストがリリースノートに載らず、`develop` と `main` の履歴もずれる）。このプルリクエストには `release` ラベルを付ける（`.github/release.yml` でリリースノートから除外される）。
   - リリース済みの版の緊急修正だけは `main` から切ったブランチで行い、`main` に向けて出す。リリース後に `main` を `develop` にマージして戻す。
-- `Cargo.toml` の `version` は「直近のリリース（`main` の版）からどれだけ変わったか」で決める。`Cargo.lock` も更新する（CI は `--locked` でビルドする）。
+- 変更のたびに `Cargo.toml` の `version` を上げ、`Cargo.lock` も更新する（CI は `--locked` でビルドする）。
   - バグ修正などの軽微な変更: パッチ（3 桁目）
-  - 機能追加: マイナー（2 桁目）
+  - 機能追加: マイナー（2 桁目。3 桁目は 0 に戻す）
   - UI の根本的な変更、計算アルゴリズムの一新などの大きな変更: メジャー（1 桁目）
-  - `develop` の版がすでに `main` より上がっていて、その上げ幅で足りるなら、プルリクエストで重ねて上げない（例: `main` が 0.4.0、`develop` が 0.5.0 のとき、修正も機能追加も 0.5.0 のまま。破壊的な変更なら 1.0.0 にする）。
+  - `develop` に入れるプルリクエストごとに、その変更の種類に応じて `develop` の版から上げる。
+    - `develop` の版がすでに `main` より上がっていても重ねて上げる。次のリリースに入る変更をまとめて 1 回だけ上げることはしない。
+    - 例: `main` が 0.4.0 のとき、アイコンの調整 → 0.4.1、配布形式の変更 → 0.4.2、自己更新の追加 → 0.5.0。リリースは 0.5.0 だが、0.4.x を経た上でのマイナー更新として扱う。
+    - 理由: 版の数字から変更の数が分かるようにするため（0.5.2 なら、0.5.0 の後に修正が 2 件あったと分かる）。
   - CI やドキュメントだけの変更では上げなくてよい。
-  - CI はプルリクエストのマージ結果の版を `main` の版と比べ、同じなら警告、下がっていればエラーにする。`develop` → `main` で同じならエラーにする。
+  - CI はプルリクエストのマージ結果の版を向き先のブランチの版と比べ、同じなら警告、下がっていればエラーにする。`develop` → `main` で同じならエラーにする。
 - `main` に push され、その版のリリースがまだなければ `release.yml` が全プラットフォームをビルドして `v<version>` を Releases に登録する。`develop` → `main` のプルリクエストでは、マージ時に出るリリースノートの下書きを CI のジョブサマリーに出す。
 - 配布対象は最低限 Windows x64 と Linux x64。加えて Windows ARM64、Linux ARM64、macOS（Intel / Apple シリコン）も出す。Linux は cargo-zigbuild で glibc 2.17 を下限にリンクし、ランナーの Ubuntu の版に依存させない（CI で必要な glibc の版を検査する）。
+- 配布形式は OS ごとに決まっている（ファイル名は `loudnorm-v<version>-<target>.<拡張子>`）。
+  - Windows: exe と README の zip。
+  - macOS: `loudnorm.app`（`packaging/macos/Info.plist` の雛形に版と最低 OS 版を埋め、`assets/icon.icns` を入れる）と README を `ditto` で zip にしたもの。Developer ID の署名・公証はしない（ad-hoc 署名のみ）。
+  - Linux: AppImage（`packaging/linux/make-appimage.sh`）を入れた tar.gz（zip だと展開ツールによっては実行権限が落ちるため）。AppDir は仕様どおり `AppRun`・`.desktop`・アイコン・`.DirIcon`（アイコンへのシンボリックリンク）を持つ。
+    - 中身は `loudnorm-v<version>-<target>/` に `loudnorm.AppImage` と README。
+    - AppImage の名前に版を入れない（同じ場所で差し替えれば、`<AppImage>.config` が版をまたいで変わらないため）。
+    - tar にビルド機の所有者情報は入れず、項目を名前順に並べる（`--owner=0 --group=0 --numeric-owner --sort=name`）。
+    - appimagetool と AppImage のランタイムは版を固定し、ダウンロードの sha256 を `build.yml` のマトリクスに書いて検証する。上げるときは両方更新する。
+    - ランタイムは静的リンクで、glibc の下限を上げず、libfuse2 も要らない。
 - `main` 以外への push でも `ci.yml` が同じビルドとテストを全プラットフォームで実行する。ただし `src/`、`Cargo.toml`、`Cargo.lock`、`.github/workflows/build.yml` のどれも変わらない push（CI やドキュメントだけの変更）では実行しない。
 - プルリクエストは、変更内容を表す適切なタイトルだけを付け、本文は空のまま作成する。
 
@@ -49,16 +66,54 @@
   - ほかの形式は lofty の具体型（FlacFile、Mp4File、VorbisFile、WavFile）で読み書きし、汎用 Tag 経由の変換で情報を落とさない。
 
 ### UI
+- exe（`build.rs` が `assets/icon.ico` を Windows リソースとして埋め込む）とウィンドウ（`assets/icon-256.png`）には、同じ `assets/` のアイコンを使う。
+  - 原画は `icon.svg`（棒 4 本）と `icon-small.svg`（棒 3 本。16 px でも棒を見分けられるよう減らした）。
+  - SVG を直したら、リポジトリのルートで `cargo run --release --locked --manifest-path tools/make_icons/Cargo.toml` を実行し、`icon.ico`・`icon.icns`・`icon-256.png` を作り直す。
+    - 描画は resvg（ブラウザや Node.js は要らない）。同じサイズと SVG の画像は 1 度だけ描いて共有する。同じ CPU アーキテクチャと同じ `Cargo.lock` なら同じバイト列になる（コミット済みの資産は x86_64 で作ったもの）。
+    - 16・20・24・32 px は `icon-small.svg`、40・48・64・256 px と `icon-256.png` は `icon.svg` から作る（20・40・64 px は Windows の拡大表示用）。
+    - `.ico` の各エントリは PNG で、256 px のエントリは `icon-256.png` と同一にする。
+    - `.icns`（macOS の `.app` 用）は PNG のエントリ `ic07`〜`ic14`（32〜1024 px）を持ち、SVG の選び方は `.ico` と同じ。`ic08`・`ic13`（256 px）は `icon-256.png` と同一にする。
+  - Windows のタイトルバー・タスクバー・Alt+Tab には eframe が `icon-256.png`（棒 4 本）を縮小して使い、エクスプローラーの 16 px には `.ico` の小サイズ（棒 3 本）が使われる。
+    - この差は許容する。
+  - Wayland ではウィンドウのアイコンを `with_icon` でなく、app_id（`loudnorm`）に一致する `.desktop` ファイルから決める。
+    - 配布物に同梱する `loudnorm.desktop`（元は `packaging/linux/loudnorm.desktop`）には `StartupWMClass=loudnorm` を書く。
 - 日本語 UI フォントを 1 つだけ選んで最優先にする（Yu Gothic UI → Meiryo UI → MS UI Gothic の順）。英字用の既定フォントと混在させるとベースラインがずれる。
 - 一覧はフォルダとファイル名を別の列にし、長い名前は中間を省略する（`abc…xyz`）。ツールチップにはその列の省略前の値を出す。
 - 設定欄が長くなっても適用ボタンは常に見える位置に置く。
 - 画面の設定値（ffmpeg の場所、方法、許容幅、目標、ピーク上限、再エンコード設定、並列数、出力、更新日時の保持、ウィンドウサイズ、列幅、グラフの表示など）は `settings.ini` に保存し、次回起動時に読み込む。新しい設定を足すときも同様にする。
-  - 場所は `%APPDATA%\loudnorm\settings.ini`（exe と同じフォルダに `settings.ini` があればそちらを優先）。
+  - 場所は Windows が `%APPDATA%\loudnorm\settings.ini`、Linux / macOS が `$XDG_CONFIG_HOME/loudnorm/settings.ini`（未設定なら `~/.config/loudnorm/settings.ini`）。exe と同じフォルダに `settings.ini` があればそちらを優先する。
+    - AppImage では隣の `settings.ini` は読まない（他のアプリと同じフォルダに置かれやすく、別のアプリの設定を上書きしうるため）。
+      - 持ち運び用は AppImage 標準の `--appimage-portable-config`（`XDG_CONFIG_HOME` を `<AppImage>.config` に向ける）に任せる。
+    - macOS では exe のフォルダ（`.app` の中）の `settings.ini` を見ない（署名済みのバンドルにファイルを足すと署名が壊れ、隔離されたまま起動したときは `.app` の隣も見えないため）。
 - ffmpeg の場所は「設定」→「環境設定…」のダイアログで、フォルダ選択とファイル選択の両方で指定できるようにする。
+  - ffmpeg の探索では、`APPDIR` の下で動いているときだけ、`APPIMAGE` の親フォルダを exe のフォルダとして扱う（`ffmpeg::exe_dir`）。
+  - macOS では exe のフォルダを探さず、PATH の後に Homebrew の 2 か所（`/opt/homebrew/bin`、`/usr/local/bin`）を探す（Finder から起動した GUI アプリの PATH に Homebrew の場所は入らないため）。
 
 ### 処理
 - 解析と適用は曲単位で並列に実行する。並列数の既定は論理コア数 − 1（最低 1）。
 - GPU はオーディオのエンコード・デコードに使えない（NVENC / NVDEC は映像専用）。
+
+### 更新
+- 「ヘルプ」→「バージョン情報…」の「更新」で、動いているアプリ自身を新しいリリースに置き換える（Windows は exe、Linux は `$APPIMAGE` の AppImage、macOS は `.app` 全体）。
+  - 旧版は同じフォルダの `.<名前>.old`（例: `.loudnorm.exe.old`）へ名前を変えて退避してから、新しい版を置く（Windows では動いている exe を消せないため）。
+  - 退避した旧版は次の起動時に消す。
+    - 消す処理が終わるまで「更新」は押せない（消せなかったときも、終わった後は押せる。残った旧版は次の更新で消し、消せなければ別の名前へ移す）。
+  - Linux で AppImage から起動していないとき、Windows で exe が一時フォルダの下にあるとき（zip を展開せずに開いたとき）、macOS で `.app` の中から起動していないときや App Translocation の下（パスに `AppTranslocation` を含む）で動いているときは更新しない。
+- 更新後に新しい版を起動するときは、起動方法を引き継ぐ。
+  - Linux で AppImage を展開して動かしている（`APPDIR` の最後の名前が `appimage_extracted_` で始まる）ときだけ、`--appimage-extract-and-run` を付ける。
+  - ランタイムはこの引数を取り除いてからアプリを起動するため、アプリは `APPDIR` で見分ける。
+- ダウンロードするのは、この target の配布ファイル（`loudnorm-v<version>-<target>.{zip,tar.gz}`）と `SHA256SUMS.txt` だけにする。
+  - URL は `https://github.com/htsign/loudnorm/releases/download/v<version>/<ファイル名>` と一致するものに限る。
+  - 配布ファイルは `SHA256SUMS.txt` の SHA-256 と照合してから使う。
+  - https だけを使い、サイズの上限（200 MiB）とタイムアウト（接続 30 秒、全体 30 分）を設ける。
+- アーカイブからはアプリの項目（`loudnorm.exe`・`loudnorm.AppImage`・`loudnorm.app`）だけを取り出す。
+  - その下にリンクや `..` などを含むパスがあれば、何も取り出さずに失敗させる。
+- 設定は新しい版を起動する直前に最後の保存をし、起動できた後は保存しない（新しい版が保存した設定を古いプロセスが上書きしないため）。
+- 解析中・適用中は更新できない。
+  - 更新中はほかの操作も始められない。
+- 起動時の更新の確認は「設定」→「環境設定…」で止められる（`settings.ini` の `[update]` `check_on_startup`）。
+  - 手動の確認と更新は、この設定にかかわらず通信する。
+- 更新の確認と自己更新の通信では、プロキシは環境変数（`HTTPS_PROXY` など）からだけ読み、TLS のルート証明書は同梱の webpki-roots を使う（OS の証明書ストアは使わない）。
 
 ### Windows
 - 起動時にコンソールを開かない（`windows_subsystem = "windows"`）。`--cli` のときだけ親プロセスのコンソールに接続する。
@@ -67,6 +122,7 @@
 
 ## 確認
 
-- `cargo test` で統計・設定まわりのユニットテストを実行する。
+- `cargo test` で統計・設定まわりのユニットテストと、アイコン資産（`.ico` と `.icns` の各サイズ、256 px のエントリと `icon-256.png` の一致）の検査を実行する。
 - 補正の結果は `--cli <フォルダ> [--apply]` で確かめられる（ラウドネス、タグ、サンプル数の比較）。
-- Windows 固有のコード（フォント、ダイアログ、コンソール）は Linux では確認できないため、その旨を明記する。
+- Windows 固有のコード（フォント、ダイアログ、コンソール、exe へのアイコン埋め込み、タイトルバー・タスクバーのアイコン）は Linux では確認できないため、その旨を明記する。
+- macOS の `.app` の組み立て（`otool`・`plutil`・`ditto`）は Linux では確認できず、CI で確かめる。x86_64 の AppImage は Linux で `make-appimage.sh` を実行して確かめられる（環境変数 `APPIMAGE_ARCH=x86_64` と、`build.yml` で固定している版の appimagetool・ランタイムが要る）。
