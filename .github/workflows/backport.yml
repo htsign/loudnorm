@@ -1,0 +1,358 @@
+# On every push to main: merge main back into develop through a pull request, so a change that went straight into main
+# (a hotfix) is not lost. .github/scripts/backport_merge.py merges main into a branch cut from develop and works out the version
+# in Cargo.toml and Cargo.lock. Without conflicts, the merge result is built and tested by build.yml and then merged with a merge
+# commit; with conflicts outside the version lines, the pull request is left open for a person to resolve.
+# Needs the repository setting "Allow GitHub Actions to create and approve pull requests" (Settings > Actions > General).
+name: Backport
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: backport
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    # Backports only come from main, also when started by hand (workflow_dispatch can pick any branch).
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      branch: ${{ steps.pr.outputs.branch }}
+      pr: ${{ steps.pr.outputs.pr }}
+      sha: ${{ steps.pr.outputs.sha }}
+      develop_sha: ${{ steps.merge.outputs.develop_sha }}
+      supersede: ${{ steps.pr.outputs.supersede }}
+      merge: ${{ steps.pr.outputs.result == 'merged' }}
+      version: ${{ steps.merge.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Test the scripts
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+
+      # The branch of a merge result is named after both commits it is made of, so that a run for a newer develop never has to
+      # overwrite the branch of an older one. The branch of a conflict points at main itself, named after main only.
+      # Exit status of backport_merge.py: 0 merged (the new version is on stdout), 2 conflicts outside the version lines,
+      # 3 nothing to backport (e.g. right after a release, when develop already holds main), anything else is an error.
+      - name: Merge main into a backport branch
+        id: merge
+        run: |
+          # Run the scripts that were just tested, from a copy: switching to the branch from develop checks out develop's own.
+          cp --recursive .github/scripts "$RUNNER_TEMP/scripts"
+          get() { sed --quiet 's/^version = "\(.*\)"/\1/p' | head --lines=1; }
+          main_branch="backport/main-$(git rev-parse --short=12 origin/main)"
+          merged_branch="$main_branch-develop-$(git rev-parse --short=12 origin/develop)"
+          {
+            echo "main_branch=$main_branch"
+            echo "merged_branch=$merged_branch"
+            echo "develop_sha=$(git rev-parse origin/develop)"
+          } >> "$GITHUB_OUTPUT"
+          git switch --create "$merged_branch" origin/develop
+          status=0
+          version=$(python3 "$RUNNER_TEMP/scripts/backport_merge.py" origin/main 2> "$RUNNER_TEMP/backport.err") || status=$?
+          cat "$RUNNER_TEMP/backport.err" >&2
+          case "$status" in
+            0)
+              # Check the version of the merge result before anything is pushed: it must be what the script printed and
+              # must not be lower than develop's. It may equal develop's, when the hotfixes only touched CI or the docs.
+              base_v=$(git show origin/develop:Cargo.toml | get)
+              head_v=$(get < Cargo.toml)
+              echo "develop $base_v -> merged $head_v (backport_merge.py printed $version)"
+              if [[ "$head_v" != "$version" ]]; then
+                echo "::error file=Cargo.toml::Version in Cargo.toml is $head_v, but backport_merge.py printed $version."
+                exit 1
+              fi
+              order=$(python3 "$RUNNER_TEMP/scripts/semver_cmp.py" "$base_v" "$head_v")
+              if [[ "$order" == down ]]; then
+                echo "::error file=Cargo.toml::Version $head_v is lower than $base_v on develop."
+                exit 1
+              fi
+              echo "result=merged" >> "$GITHUB_OUTPUT"
+              echo "version=$version" >> "$GITHUB_OUTPUT" ;;
+            2)
+              # Point the branch at main itself: a conflict resolved on the pull request page then lands on this branch,
+              # not on main, which a pull request from main would change.
+              git switch --create "$main_branch" origin/main
+              echo "result=conflict" >> "$GITHUB_OUTPUT" ;;
+            3)
+              echo "result=none" >> "$GITHUB_OUTPUT"
+              echo "::notice::Nothing to backport: develop already holds everything in main." ;;
+            *)
+              echo "::error::backport_merge.py failed with exit status $status"
+              exit "$status" ;;
+          esac
+
+      # No push here overwrites anything (there is no force push): a branch that already exists on origin is reused when it holds
+      # exactly this merge result, and otherwise left alone, with the backport left for a person.
+      - name: Push the branch and open the pull request
+        id: pr
+        if: steps.merge.outputs.result != 'none'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN_BRANCH: ${{ steps.merge.outputs.main_branch }}
+          MERGED_BRANCH: ${{ steps.merge.outputs.merged_branch }}
+          RESULT: ${{ steps.merge.outputs.result }}
+          VERSION: ${{ steps.merge.outputs.version }}
+        run: |
+          get() { sed --quiet 's/^version = "\(.*\)"/\1/p' | head --lines=1; }
+          # Text for a workflow command (::warning:: and the like) on one line.
+          escape() {
+            local s=$1
+            s=${s//'%'/'%25'}
+            s=${s//$'\r'/'%0D'}
+            s=${s//$'\n'/'%0A'}
+            printf '%s' "$s"
+          }
+          # The version a person has to set: the one backport_merge.py would have set, worked out from the same three versions.
+          manual_version() {
+            local bases base_v develop_v main_v
+            bases=$(git merge-base --all origin/main origin/develop 2>&1) || { echo "$bases"; return 1; }
+            [[ -n "$bases" && "$bases" != *$'\n'* ]] || { echo "main and develop do not have exactly one merge base"; return 1; }
+            base_v=$(git show "$bases:Cargo.toml" | get)
+            develop_v=$(git show origin/develop:Cargo.toml | get)
+            main_v=$(git show origin/main:Cargo.toml | get)
+            python3 "$RUNNER_TEMP/scripts/backport_version.py" "$base_v" "$develop_v" "$main_v" 2>&1
+          }
+          # The commit a branch points at on origin; nothing when the branch does not exist there.
+          tip_of() {
+            local remote
+            remote=$(git ls-remote --heads origin "refs/heads/$1") || return 1
+            printf '%s' "${remote%%$'\t'*}"
+          }
+          # Whether commit $1 is the merge of origin/develop and origin/main (in this order) that this run made: same parents, same tree.
+          same_result() {
+            [[ "$(git rev-list --parents --max-count=1 "$1")" == "$1 $(git rev-parse origin/develop) $(git rev-parse origin/main)" ]] &&
+              [[ "$(git rev-parse "$1^{tree}")" == "$(git rev-parse "HEAD^{tree}")" ]]
+          }
+
+          result="$RESULT"
+          reason=conflict
+          reused=false
+          kept=false
+          branch="$MAIN_BRANCH"
+          sha=
+          push_err=
+          if [[ "$result" == merged ]]; then
+            branch="$MERGED_BRANCH"
+            tip=$(tip_of "$branch")
+            if [[ -n "$tip" ]]; then
+              # A rerun, or a branch somebody else pushed. Fetch it by its name, not relying on what checkout fetched.
+              git fetch --quiet origin "refs/heads/$branch"
+              if same_result "$tip"; then
+                reused=true
+                sha="$tip"
+                echo "::notice::$branch already holds this merge result and is reused."
+              else
+                echo "::warning::$branch already exists on origin with other contents, so it is not overwritten and the backport is left for a person."
+                result=conflict
+                reason=existing
+              fi
+            elif push_err=$(git push origin "$branch" 2>&1); then
+              sha=$(git rev-parse HEAD)
+            elif [[ "${push_err,,}" == *workflow* ]]; then
+              # GITHUB_TOKEN has no workflows permission, so a push that changes files under .github/workflows is refused.
+              echo "::warning::Pushing $branch was refused because of workflow files, so the backport is left for a person: $(escape "$push_err")"
+              result=conflict
+              reason=refused
+            else
+              # Includes a push that lost a race (non-fast-forward): nothing is forced, the run fails.
+              echo "::error::Pushing $branch failed: $(escape "$push_err")"
+              exit 1
+            fi
+          fi
+          if [[ "$result" == conflict ]]; then
+            branch="$MAIN_BRANCH"
+            if [[ "$reason" != conflict ]]; then
+              # Fell back from a merge result: the local branch is still that merge result.
+              git switch --force-create "$branch" origin/main
+            fi
+            # A person may have pushed to this branch to resolve the conflicts (the summary asks for it), so it is left as it is.
+            tip=$(tip_of "$branch")
+            if [[ -n "$tip" ]]; then
+              kept=true
+              sha="$tip"
+              echo "::notice::$branch already exists on origin and is left as it is."
+            else
+              git push origin "$branch"
+              sha=$(git rev-parse HEAD)
+            fi
+          fi
+          {
+            echo "result=$result"
+            echo "branch=$branch"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$result" == merged ]]; then
+            title="Backport main into develop as v$VERSION"
+          elif [[ "$reason" == conflict ]]; then
+            title="Backport main into develop (resolve conflicts by hand)"
+          else
+            title="Backport main into develop (push refused; backport by hand)"
+          fi
+          # A rerun finds the pull request it opened before; its title follows the result of this run.
+          created=false
+          found=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$GITHUB_REPOSITORY_OWNER:$branch" -f state=open --jq '.[0] // empty | [.number, .title] | @tsv')
+          if [[ -z "$found" ]]; then
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls" -f head="$branch" -f base=develop -f title="$title" -f body='' --jq .number)
+            created=true
+          else
+            pr=${found%%$'\t'*}
+            if [[ "${found#*$'\t'}" != "$title" ]]; then
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f title="$title" > /dev/null
+            fi
+          fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$pr"
+
+          # The other open backport pull requests (of this repository, into develop). A merge result replaces those made
+          # for a main commit that is an ancestor of main now (the same one included): the merge job closes them.
+          # Those for a commit that main does not hold (or that cannot be resolved) are left open.
+          if ! open=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=develop&per_page=100" \
+            --jq ".[] | select(.head.repo.full_name == \"$GITHUB_REPOSITORY\" and (.head.ref | startswith(\"backport/main-\"))) | [.number, .head.ref] | join(\" \")"); then
+            echo "::warning::Could not list the open backport pull requests."
+            open=
+          fi
+          others=
+          supersede=
+          while read -r n ref; do
+            [[ -n "$n" && "$n" != "$pr" ]] || continue
+            others="$others #$n"
+            if [[ "$result" == merged ]]; then
+              old=${ref#backport/main-}
+              old=${old%%-develop-*}
+              if [[ "$old" =~ ^[0-9a-f]+$ ]] && full=$(git rev-parse --verify --quiet "$old^{commit}") &&
+                git merge-base --is-ancestor "$full" origin/main; then
+                supersede="$supersede $n"
+              fi
+            fi
+          done <<< "$open"
+          others=${others# }
+          echo "supersede=${supersede# }" >> "$GITHUB_OUTPUT"
+          if [[ "$result" == conflict && "$created" == true && -n "$others" ]]; then
+            echo "::warning::Other backport pull requests are still open: $others"
+          fi
+
+          {
+            if [[ "$result" == merged ]]; then
+              echo "## Backport main into develop as v$VERSION"
+              echo
+              echo "Pull request: $url"
+              echo
+              echo "It is built and tested by the Build workflow, and then merged with a merge commit."
+              if [[ "$reused" == true ]]; then
+                echo
+                echo "The branch already held this merge result from an earlier run, so it was not pushed again."
+              fi
+            else
+              echo "## Backport main into develop needs a hand"
+              echo
+              echo "Pull request: $url (left open, not merged)"
+              echo
+              case "$reason" in
+                refused)
+                  echo "Git refused to push the merge result:"
+                  echo
+                  printf '    %s\n' "${push_err//$'\n'/$'\n'    }"
+                  echo
+                  echo "It names workflow files: GITHUB_TOKEN has no workflows permission, so a change under .github/workflows"
+                  echo "cannot be pushed by this workflow and has to be backported by hand." ;;
+                existing)
+                  echo "The branch $MERGED_BRANCH already exists on origin with other contents than this merge result (somebody may"
+                  echo "have pushed to it), so it was not overwritten and the backport is left for a person." ;;
+                *)
+                  echo "backport_merge.py reported:"
+                  echo
+                  sed 's/^/    /' "$RUNNER_TEMP/backport.err" ;;
+              esac
+              echo
+              if manual=$(manual_version); then
+                echo "Version to set in Cargo.toml and Cargo.lock: $manual"
+              else
+                echo "The version to set could not be worked out: $manual"
+              fi
+              echo
+              if [[ "$kept" == true ]]; then
+                echo "The branch $branch already existed on origin and was left as it is."
+                echo
+              fi
+              echo "To backport by hand, fetch the pull request branch, merge develop into it, resolve the conflicts,"
+              echo "set the version, and push it:"
+              echo
+              echo "    git fetch origin"
+              echo "    git switch $branch"
+              echo "    git merge origin/develop"
+              echo "    git push origin $branch"
+              echo
+              echo 'Merge it with "Create a merge commit" (not squash or rebase).'
+              if [[ -n "$others" ]]; then
+                echo
+                echo "Other backport pull requests are still open: $others (not closed)."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.merge == 'true'
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.prepare.outputs.sha }}
+
+  merge:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.merge == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ needs.prepare.outputs.pr }}
+      SHA: ${{ needs.prepare.outputs.sha }}
+      DEVELOP_SHA: ${{ needs.prepare.outputs.develop_sha }}
+      SUPERSEDE: ${{ needs.prepare.outputs.supersede }}
+    steps:
+      - name: Check that develop has not moved
+        run: |
+          # GitHub merges the head into develop as it is now, so after a push to develop the result would be a combination
+          # that no build has seen. (A push in the moments between this check and the merge cannot be excluded.)
+          current=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/develop" --jq .object.sha)
+          if [[ "$current" != "$DEVELOP_SHA" ]]; then
+            echo "::error::develop moved from $DEVELOP_SHA to $current while the backport was built, so it was not merged. Run Backport again with workflow_dispatch."
+            exit 1
+          fi
+
+      - name: Merge the pull request
+        run: |
+          # A merge commit, never squash or rebase: with those the hotfix would not enter develop's history,
+          # and the next release (develop -> main) would conflict at the same lines again.
+          # sha makes the API refuse if the pull request moved on after the build that was run for this commit.
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" -f merge_method=merge -f sha="$SHA"
+
+      # The pull requests that prepare chose (open ones made for a commit of main that main now holds): this one replaces them.
+      # Re-running failed jobs reuses prepare's outputs, so the list is the one judged against the main of the first run.
+      - name: Close superseded backport pull requests
+        run: |
+          for n in $SUPERSEDE; do
+            # The backport is already merged; failing to tidy up must not fail the run.
+            gh api "repos/$GITHUB_REPOSITORY/issues/$n/comments" -f body="Superseded by #$PR." > /dev/null &&
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$n" -f state=closed > /dev/null ||
+              echo "::warning::Could not close the superseded pull request #$n."
+          done

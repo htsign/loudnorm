@@ -1,6 +1,6 @@
 # Branch pushes: build and test every platform (same jobs as a release, without publishing), only when
 # the push changes the code, its dependencies or the build itself; CI- or docs-only pushes skip it.
-# Pull requests: compare the version in Cargo.toml with the base branch (every PR bumps from it).
+# Pull requests: compare the version in Cargo.toml with the base branch (every PR bumps from it), and test the scripts in .github/scripts.
 # develop -> main pull requests: also preview the release notes the merge will publish.
 name: CI
 
@@ -53,6 +53,15 @@ jobs:
             up) ;;
             *) echo "::error file=Cargo.toml::Cannot compare versions ($base_v, $head_v): $order"; exit 1 ;;
           esac
+
+  # Its own job, so that a failing test does not hide the result of the version comparison.
+  scripts:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Test the scripts
+        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
 
   release-notes:
     # Pull requests from forks get a read-only token, which the generate-notes API refuses.

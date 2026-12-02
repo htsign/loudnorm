@@ -1,10 +1,17 @@
 # Reusable: test, build and package loudnorm for every supported platform.
 # Each job uploads one artifact named "loudnorm-<target>" holding a .zip (Windows: exe + README; macOS: loudnorm.app
 # + README) or a .tar.gz (Linux: loudnorm.AppImage + README).
+# The optional input "ref" builds that commit instead of the caller's own (the backport workflow builds its branch this way).
 name: Build
 
 on:
   workflow_call:
+    inputs:
+      ref:
+        description: Commit (or branch) to build; empty builds the commit of the calling workflow
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -44,6 +51,8 @@ jobs:
           - { os: macos-latest, target: aarch64-apple-darwin }
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
 
       # Some images (e.g. Windows on Arm) may come without rustup.
       - name: Install rustup if missing
