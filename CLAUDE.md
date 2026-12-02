@@ -25,7 +25,39 @@
 - ブランチは `main`（リリース済みの状態）と `develop`（次のリリースの統合先）の 2 本。
   - 通常の作業は `develop` から切ったブランチで行い、プルリクエストは `develop` に向ける。
   - リリースは `develop` → `main` のプルリクエストで行い、「Create a merge commit」でマージする（squash / rebase にすると `develop` 側のプルリクエストがリリースノートに載らず、`develop` と `main` の履歴もずれる）。このプルリクエストには `release` ラベルを付ける（`.github/release.yml` でリリースノートから除外される）。
-  - リリース済みの版の緊急修正だけは `main` から切ったブランチで行い、`main` に向けて出す。リリース後に `main` を `develop` にマージして戻す。
+  - リリース済みの版の緊急修正だけは `main` から切ったブランチで行い、`main` に向けて出す。
+    - 緊急修正で上げるのは版のパッチ（3 桁目）だけにする。
+      - マイナー・メジャーを上げると、下記の `develop` に戻すワークフローが失敗する。
+      - CI やドキュメントだけの変更では上げない。
+  - `main` に push されると、`backport.yml` が `main` を `develop` にマージして戻すプルリクエストを出す。
+    - 手で戻すのは、ワークフローが人に任せたときか、失敗したときだけにする。
+    - `develop` の版はワークフローが決め、`Cargo.toml` と `Cargo.lock` の両方を直す。
+      - `develop` の版が、まだ `develop` に戻していない緊急修正のうち最初のものを出す前の `main` の版（`main` と `develop` の merge-base の版）から上がっていれば、`develop` の版のパッチに、その版から `main` で上がったパッチの数（緊急修正の数）を足す。
+        - 例: `main` 0.5.0、`develop` 0.5.2 のとき、`main` に緊急修正 0.5.1 を出して戻すと、`develop` は 0.5.3 になる。
+        - 例: `main` 0.5.0、`develop` 0.5.1 のとき、`main` に緊急修正 0.5.1 を出して戻すと、版が同じでも `develop` は 0.5.2 になる。
+      - 上がっていなければ、`main` の版をそのまま採る。
+      - CI やドキュメントだけの変更は版を上げないため、緊急修正の数に入らない。
+    - `main` と `develop` の merge-base から `main` に差分が無ければ（リリース直後など）、何もしない。
+    - 版の行以外が衝突しなければ、`develop` から切ったブランチ（`backport/main-<main の 12 桁>-develop-<develop の 12 桁>`）に `main` をマージし、版を直して検査し、`build.yml` でビルド・テストしてから、マージコミットで自動でマージする。
+      - `GITHUB_TOKEN` で作ったプルリクエストでは `ci.yml` が承認待ちになり自動では走らないため、ワークフローの中で版の検査とビルド・テストをする。
+      - マージした後、置き換わった古いバックポートのプルリクエスト（今の `main` に含まれる `main` のコミットから作ったもの）を閉じる。
+      - ビルドの間に `develop` が進んだときは、マージせずに失敗する。
+        - Actions で Backport を `main` で手動実行（workflow_dispatch）し直す。
+    - 次のときは、`main` を指すブランチ `backport/main-<main の 12 桁>` から `develop` へのプルリクエストを開いたまま残し、人に任せる（ワークフローは成功で終わる）。
+      - 版の行（`Cargo.toml` / `Cargo.lock`）以外が衝突したとき。
+      - `.github/workflows` を変える push が `GITHUB_TOKEN` で拒否されたとき。
+      - 自動でマージするためのブランチが、別の中身ですでにあるとき。
+    - 人に任せられたら、そのブランチに `develop` をマージして衝突を解き、ワークフローのジョブサマリーに出る版を `Cargo.toml` と `Cargo.lock` に設定して push する。
+      - サマリーに版を計算できなかった旨が出たときは、版を上の規則で求める。
+      - マージする直前に `develop` の版を確かめ、版を設定した後に進んでいれば、`develop` をマージし直して版を上の規則で求め直す。
+      - `main` 自体には入れない。
+      - このプルリクエストも「Create a merge commit」でマージする（squash / rebase にすると緊急修正が `develop` の履歴に入らず、次のリリースで同じ箇所が衝突するため）。
+    - ワークフローが失敗したとき（ビルド・テストの失敗、`main` と `develop` の merge-base が複数あるときなど）は、ジョブのログで原因を確かめる。
+      - 原因は `develop` か `main` で直し、バックポートのブランチには push しない。
+      - 直してから Backport を `main` で手動実行し直すか、手で戻す。
+        - 手で戻すときは、`main` を指すブランチを自分で作って `develop` をマージし、版を上の規則で求めて設定し、`develop` へのプルリクエストで出す（マージ直前の `develop` の版の確認と「Create a merge commit」でのマージは、人に任せられたときと同じ）。
+    - ワークフローはブランチを force push しない（同名のブランチがすでにあれば、同じマージ結果なら使い回し、そうでなければ上書きしない）。
+    - プルリクエストを作れるよう、リポジトリの Settings → Actions → General で「Allow GitHub Actions to create and approve pull requests」を有効にしておく。
 - 変更のたびに `Cargo.toml` の `version` を上げ、`Cargo.lock` も更新する（CI は `--locked` でビルドする）。
   - バグ修正などの軽微な変更: パッチ（3 桁目）
   - 機能追加: マイナー（2 桁目。3 桁目は 0 に戻す）
@@ -36,6 +68,7 @@
     - 理由: 版の数字から変更の数が分かるようにするため（0.5.2 なら、0.5.0 の後に修正が 2 件あったと分かる）。
   - CI やドキュメントだけの変更では上げなくてよい。
   - CI はプルリクエストのマージ結果の版を向き先のブランチの版と比べ、同じなら警告、下がっていればエラーにする。`develop` → `main` で同じならエラーにする。
+  - プルリクエストでは、CI が `.github/scripts` の unittest も実行する。
 - `main` に push され、その版のリリースがまだなければ `release.yml` が全プラットフォームをビルドして `v<version>` を Releases に登録する。`develop` → `main` のプルリクエストでは、マージ時に出るリリースノートの下書きを CI のジョブサマリーに出す。
 - 配布対象は最低限 Windows x64 と Linux x64。加えて Windows ARM64、Linux ARM64、macOS（Intel / Apple シリコン）も出す。Linux は cargo-zigbuild で glibc 2.17 を下限にリンクし、ランナーの Ubuntu の版に依存させない（CI で必要な glibc の版を検査する）。
 - 配布形式は OS ごとに決まっている（ファイル名は `loudnorm-v<version>-<target>.<拡張子>`）。
@@ -123,6 +156,7 @@
 ## 確認
 
 - `cargo test` で統計・設定まわりのユニットテストと、アイコン資産（`.ico` と `.icns` の各サイズ、256 px のエントリと `icon-256.png` の一致）の検査を実行する。
+- `python3 -m unittest discover -s .github/scripts -p 'test_*.py'` で、版の計算とバックポートのマージのスクリプト（`.github/scripts/`）をテストする。
 - 補正の結果は `--cli <フォルダ> [--apply]` で確かめられる（ラウドネス、タグ、サンプル数の比較）。
 - Windows 固有のコード（フォント、ダイアログ、コンソール、exe へのアイコン埋め込み、タイトルバー・タスクバーのアイコン）は Linux では確認できないため、その旨を明記する。
 - macOS の `.app` の組み立て（`otool`・`plutil`・`ditto`）は Linux では確認できず、CI で確かめる。x86_64 の AppImage は Linux で `make-appimage.sh` を実行して確かめられる（環境変数 `APPIMAGE_ARCH=x86_64` と、`build.yml` で固定している版の appimagetool・ランタイムが要る）。
