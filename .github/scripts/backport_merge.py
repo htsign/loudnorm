@@ -6,8 +6,9 @@ and Cargo.lock to the one from backport_version.next_version, and prints it.
 Exit status:
   0  merged; the new version is printed
   1  other error (wrong arguments, versions that break the hotfix rules, more than one merge base, a failing git
-     command, a merge already in progress); the message is printed to stderr. A merge this script has started is
-     aborted; a merge that was already in progress is left untouched
+     command or file operation, a merge already in progress, uncommitted changes in the index or in tracked files);
+     the message is printed to stderr. A merge this script has started is aborted; a merge that was already in
+     progress is left untouched
   2  conflicts outside the version lines; the merge is aborted and the conflicted files are printed to stderr
   3  nothing to backport (no difference from the merge-base to MAIN_REF)
 """
@@ -91,6 +92,9 @@ def merge_in_progress():
 def backport(main_ref):
     if merge_in_progress():
         sys.exit("a merge is already in progress; conclude or abort it first")
+    status = git("status", "--porcelain", "--untracked-files=no").stdout
+    if status:
+        sys.exit(f"uncommitted changes in the index or in tracked files; commit or stash them first:\n{status.rstrip()}")
     merge_bases = git("merge-base", "--all", "HEAD", main_ref).stdout.split()
     if len(merge_bases) != 1:
         sys.exit(f"HEAD and {main_ref} have {len(merge_bases)} merge bases; merge {main_ref} into develop by hand")
@@ -125,10 +129,11 @@ def main():
         sys.exit("Usage: python3 backport_merge.py MAIN_REF")
     try:
         backport(sys.argv[1])
-    except subprocess.CalledProcessError as e:
+    except (subprocess.CalledProcessError, OSError) as e:
         if merge_in_progress():
             git("merge", "--abort", check=False)
-        sys.exit(e.stderr.strip() or str(e))
+        stderr = e.stderr.strip() if isinstance(e, subprocess.CalledProcessError) else ""
+        sys.exit(stderr or str(e))
 
 
 if __name__ == "__main__":

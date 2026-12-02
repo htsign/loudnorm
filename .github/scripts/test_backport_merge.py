@@ -384,13 +384,12 @@ class BackportMergeTest(unittest.TestCase):
         repo.set_version("0.5.1")
         repo.commit("Change on develop")
         repo.git("switch", "main")
-        repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
+        repo.write("src/new.rs", "// hotfix\n")
         repo.set_version("0.5.1")
-        repo.commit("Hotfix")
+        repo.commit("Hotfix adding new.rs")
         repo.git("switch", "-c", "backport", "develop")
         head = repo.head()
-        local = MAIN_RS.replace("hello", "hello, local")
-        repo.write("src/main.rs", local)
+        repo.write("src/new.rs", "local\n")
 
         result = repo.run_script("main")
 
@@ -399,8 +398,10 @@ class BackportMergeTest(unittest.TestCase):
         self.assertFalse(repo.has_ref("MERGE_HEAD"))
         self.assertEqual(result.stdout, "")
         self.assertNotIn("Traceback", result.stderr)
-        self.assertEqual(repo.read("src/main.rs"), local)
-        self.assertEqual(repo.git("status", "--porcelain"), "M src/main.rs")
+        self.assertIn("src/new.rs", result.stderr)
+        self.assertNotIn("uncommitted changes", result.stderr)
+        self.assertEqual(repo.read("src/new.rs"), "local\n")
+        self.assertEqual(repo.git("status", "--porcelain"), "?? src/new.rs")
 
     def test_exits_with_1_when_there_are_multiple_merge_bases(self):
         repo = self.repo
@@ -492,6 +493,67 @@ class BackportMergeTest(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(repo.head(), head)
         self.assertEqual(repo.git("rev-parse", "MERGE_HEAD"), other)
+
+    def test_exits_with_1_and_leaves_no_merge_when_a_file_operation_fails_after_starting_it(self):
+        repo = self.repo
+        repo.git("switch", "-c", "develop")
+        repo.write("src/app.rs", "// develop\n")
+        repo.commit("Change on develop")
+        repo.git("switch", "main")
+        repo.write("Cargo.toml", CARGO_TOML.format(version="0.5.1"))
+        repo.git("rm", "-q", "Cargo.lock")
+        repo.commit("Hotfix deleting Cargo.lock")
+        repo.git("switch", "-c", "backport", "develop")
+        head = repo.head()
+
+        result = repo.run_script("main")
+
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertIn("Cargo.lock", result.stderr)
+        self.assertEqual(repo.head(), head)
+        self.assertFalse(repo.has_ref("MERGE_HEAD"))
+        self.assertEqual(repo.git("status", "--porcelain"), "")
+
+    def test_exits_with_1_and_changes_nothing_when_tracked_files_have_uncommitted_changes(self):
+        local_cargo_toml = CARGO_TOML.format(version="0.5.0").replace('foo = "1.0"', 'foo = "1.3"')
+        cases = [
+            ("unstaged change in an unrelated file", "src/app.rs", "// local\n", False, True),
+            ("staged change in an unrelated file", "src/app.rs", "// local\n", True, True),
+            ("unstaged change in Cargo.toml", "Cargo.toml", local_cargo_toml, False, False),
+        ]
+        for name, path, local, staged, hotfix_raises_version in cases:
+            with self.subTest(name):
+                repo = self.make_repo()
+                repo.git("switch", "-c", "develop")
+                repo.write("src/app.rs", "// develop\n")
+                repo.commit("Change on develop")
+                repo.git("switch", "main")
+                if hotfix_raises_version:
+                    repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
+                    repo.set_version("0.5.1")
+                else:
+                    repo.write("README.md", "docs\n")
+                repo.commit("Hotfix")
+                repo.git("switch", "-c", "backport", "develop")
+                head = repo.head()
+                repo.write(path, local)
+                if staged:
+                    repo.git("add", path)
+                status = repo.git("status", "--porcelain")
+
+                result = repo.run_script("main")
+
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn("uncommitted changes", result.stderr)
+                self.assertIn(path, result.stderr)
+                self.assertEqual(repo.head(), head)
+                self.assertFalse(repo.has_ref("MERGE_HEAD"))
+                self.assertEqual(repo.read(path), local)
+                self.assertEqual(repo.git("status", "--porcelain"), status)
 
     @unittest.skipIf(sys.platform == "win32", "the hooks are shell scripts, which git on Windows does not run as written here")
     def test_exits_with_1_and_aborts_the_merge_when_git_fails_after_starting_it(self):
