@@ -55,7 +55,7 @@
     - ワークフローが失敗したとき（ビルド・テストの失敗、`main` と `develop` の merge-base が複数あるときなど）は、ジョブのログで原因を確かめる。
       - 原因は `develop` か `main` で直し、バックポートのブランチには push しない。
       - 直してから Backport を `main` で手動実行し直すか、手で戻す。
-        - 手で戻すときは、`main` を指すブランチを自分で作って `develop` をマージし、版を上の規則で求めて設定し、`develop` へのプルリクエストで出す（「Create a merge commit」でマージする）。
+        - 手で戻すときは、`main` を指すブランチを自分で作って `develop` をマージし、版を上の規則で求めて設定し、`develop` へのプルリクエストで出す（マージ直前の `develop` の版の確認と「Create a merge commit」でのマージは、人に任せられたときと同じ）。
     - ワークフローはブランチを force push しない（同名のブランチがすでにあれば、同じマージ結果なら使い回し、そうでなければ上書きしない）。
     - プルリクエストを作れるよう、リポジトリの Settings → Actions → General で「Allow GitHub Actions to create and approve pull requests」を有効にしておく。
 - 変更のたびに `Cargo.toml` の `version` を上げ、`Cargo.lock` も更新する（CI は `--locked` でビルドする）。
