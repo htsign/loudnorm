@@ -20,7 +20,7 @@
 
 ## インストールと起動
 
-GitHub Releases の配布ファイルから、お使いの OS と CPU に合うものをダウンロードします（ファイル名は下の「バージョンとリリース」の表）。インストーラーはありません。
+GitHub Releases の配布ファイルから、お使いの OS と CPU に合うものをダウンロードします（ファイル名は下の「配布ファイル」の表）。インストーラーはありません。
 
 ### Windows
 
@@ -54,14 +54,6 @@ cd loudnorm-v<version>-x86_64-unknown-linux-gnu
     - この場合、ffmpeg は `squashfs-root/usr/bin/` を「exe と同じフォルダ」として探します。
 - X11 / Wayland / OpenGL などのライブラリは同梱せず、システムのものを使います。
 - ランチャーやファイルマネージャーのアイコン、Wayland でのウィンドウアイコンは `.desktop` から決まります。AppImage は `.desktop` を持っていますが、メニューへ登録するには AppImageLauncher や appimaged などのデスクトップ統合ツールを使ってください。
-
-## ビルド（Windows）
-
-```
-cargo build --release
-```
-
-`target\release\loudnorm.exe` ができます。MSVC ツールチェーン（Visual Studio Build Tools）が必要です。
 
 ## 実行に必要なもの
 
@@ -105,7 +97,7 @@ cargo build --release
 - 起動時の確認は既定でオンです。「設定」→「環境設定…」の「起動時に更新を確認する」で切り替えられます（設定ファイルでは `[update]` の `check_on_startup`）。
   - オフのときは起動時には通信しません（下の「更新を確認」と「更新」を押したときは通信します）。
 - 「ヘルプ」→「バージョン情報…」の「更新を確認」で、いつでも手動で確認できます。
-- 確認のリクエストには、アプリ名とバージョン（User-Agent）が含まれます。確認できなかったとき（オフライン等）も、ほかの操作には影響しません。
+- 確認できなかったとき（オフライン等）も、ほかの操作には影響しません。
 
 ### 新しいバージョンへの更新
 
@@ -117,7 +109,6 @@ cargo build --release
 | macOS | `loudnorm.app`（中身ごと） |
 | Linux | 起動している AppImage（`loudnorm.AppImage`） |
 
-- 解析中・適用中は押せません。
 - 古いバージョンは同じフォルダに `.<名前>.old`（例: `.loudnorm.exe.old`）として退避し、次の起動時に消します。
 - アプリのあるフォルダに書き込めないと更新できません（Windows の `Program Files` など）。
   - 書き込める場所に置いてください。
@@ -152,27 +143,7 @@ Opus はどの方法でも、ヘッダの出力ゲイン（Q7.8、1/256 dB 単�
 - 更新日時は既定で元のまま保ちます。
 - 既存の ReplayGain タグがある曲を補正すると、そのタグの値は補正前のままになります（表に注記が出ます）。
 
-## コマンドライン（テスト用）
-
-```
-loudnorm --cli <フォルダ> [--method reencode|lossless|tags] [--tol 1.0] [--mp3 cbr320|cbr256|v0] [--out 出力フォルダ] [--jobs N] [--sample-peak] [--fallback] [--apply]
-```
-
-`--apply` を付けない限りファイルは変更しません。Windows では GUI アプリとしてビルドされるため起動時にコンソールは開きません。`--cli` のときは起動元のコマンドプロンプトに出力しますが、プロンプトは処理の終了を待たずに戻ります（`start /wait loudnorm.exe --cli ...` で待てます）。
-
-## バージョンとリリース
-
-開発は `develop` ブランチに集め、`develop` を `main` にマージしたときにまとめてリリースします。`main` は常にリリース済みの状態です。
-
-バージョンは `Cargo.toml` の `version` で管理し、`develop` に入れるプルリクエストごとに、変更の種類に応じて次の基準で上げます（`Cargo.lock` も一緒に更新）。`develop` の版がすでにリリース（`main`）より上がっていても重ねて上げるため、1 回のリリースの間に何度か上がることがあります。
-
-| 変更 | 上げる桁 | 例 |
-|---|---|---|
-| バグ修正などの軽微な変更 | パッチ（3 桁目） | 0.2.0 → 0.2.1 |
-| 機能追加 | マイナー（2 桁目） | 0.2.1 → 0.3.0 |
-| UI の根本的な変更、計算アルゴリズムの一新などの大きな変更 | メジャー（1 桁目） | 0.3.0 → 1.0.0 |
-
-`main` に push されたとき、その版のリリースがまだなければ GitHub Actions が全プラットフォーム向けにビルドし、Releases に `v<version>` として登録します（タグもそのコミットに作成）。
+## 配布ファイル
 
 | 配布ファイル | 対象 |
 |---|---|
@@ -184,7 +155,3 @@ loudnorm --cli <フォルダ> [--method reencode|lossless|tags] [--tol 1.0] [--m
 | `loudnorm-v<version>-aarch64-apple-darwin.zip` | macOS Apple シリコン（同上） |
 | `loudnorm-v<version>-src.tar.gz` / `-src.zip` | ソース |
 | `SHA256SUMS.txt` | 上記のチェックサム |
-
-Linux の `loudnorm.AppImage` は `packaging/linux/make-appimage.sh`、macOS の `loudnorm.app` は `packaging/macos/Info.plist` と `assets/icon.icns` から、GitHub Actions が作ります。
-
-`main` 以外のブランチへの push でも、`src/`、`Cargo.toml`、`Cargo.lock`、ビルドの定義（`.github/workflows/build.yml`）のいずれかが変わっていれば同じビルドとテストが走ります（リリースはしません）。プルリクエストでは、マージ後のバージョンを向き先のブランチと比べ、同じなら警告、下がっていればエラーにします。`develop` から `main` へのプルリクエストでは、同じ場合もエラーにし、マージで公開されるリリースノートの下書きをジョブサマリーに出します。
