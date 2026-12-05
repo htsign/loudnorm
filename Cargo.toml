@@ -1,10 +1,14 @@
 [package]
 name = "loudnorm"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 
 [dependencies]
-eframe = "0.37"
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "links", "system_fonts", "wayland", "web_screen_reader", "wgpu", "x11"] }
+egui_system_font_provider = "0.37"
+# Not used directly: enables winit's default features (wayland-dlopen, wayland-csd-adwaita), which eframe's "winit/default" did.
+# Keep the version the same as the winit that eframe uses.
+winit = "0.30"
 egui_extras = "0.37"
 rfd = "0.18"
 symphonia = { version = "0.6", features = ["all"] }

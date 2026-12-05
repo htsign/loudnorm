@@ -5,8 +5,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use eframe::egui::epaint::text::{FallbackRequest, FontProvider};
 use eframe::egui::{self, Color32, RichText, Stroke};
 use egui_extras::{Column, TableBuilder};
+use egui_system_font_provider::SystemFontProvider;
 use rayon::prelude::*;
 
 use crate::apply::{self, ApplyOptions, Mp3Encode, Output};
@@ -140,9 +142,10 @@ const ACCENT: Color32 = Color32::from_rgb(64, 120, 242);
 const WARN: Color32 = Color32::from_rgb(226, 122, 40);
 const BAD: Color32 = Color32::from_rgb(214, 64, 64);
 
-/// Pick a Japanese UI font and make it the *primary* font, so Latin and Japanese text share one set of metrics
-/// (mixing egui's default Latin font with a CJK fallback misaligns baselines, notably with Yu Gothic).
-/// Returns a description of the chosen face.
+/// Pick a Japanese UI font from the OS and make it the *primary* font, so Latin and Japanese text share one set of
+/// metrics (mixing a separate Latin font with a CJK fallback misaligns baselines, notably with Yu Gothic).
+/// Falls back to the font the OS picks for Japanese when none of the known files exists.
+/// Returns a description of the chosen face, or `None` (leaving the fonts as they are) when no Japanese font is found.
 fn install_fonts(ctx: &egui::Context) -> Option<String> {
     // (file, family to look for), in order of preference. Faces with a non-regular weight or italics are skipped,
     // e.g. YuGothR.ttc also holds "Yu Gothic UI Semilight".
@@ -180,9 +183,16 @@ fn install_fonts(ctx: &egui::Context) -> Option<String> {
             }
         }
     }
-    let (data, index, label) = chosen?;
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert("jp".into(), Arc::new(egui::FontData::from_blob(Arc::new(data), index)));
+    let (data, label) = match chosen {
+        Some((data, index, label)) => (egui::FontData::from_blob(Arc::new(data), index), label),
+        None => {
+            let request = FallbackRequest { cluster: "あ", family: &egui::FontFamily::Proportional };
+            let found = SystemFontProvider::new().with_locale(Some("ja")).font_for(&request)?;
+            (found.data, found.name)
+        }
+    };
+    let mut fonts = egui::FontDefinitions::empty();
+    fonts.font_data.insert("jp".into(), Arc::new(data));
     fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "jp".into());
     fonts.families.entry(egui::FontFamily::Monospace).or_default().push("jp".into());
     ctx.set_fonts(fonts);
@@ -1498,5 +1508,12 @@ mod tests {
         for st in [Install::Running, installed()] {
             assert!(!can_check(false, &st), "{st:?}");
         }
+    }
+
+    #[test]
+    fn no_egui_builtin_font_is_embedded_in_the_executable() {
+        let embedded: &[&str] = egui::FontDefinitions::builtin_font_names();
+
+        assert_eq!(embedded, &[] as &[&str], "egui's default fonts are embedded in the executable");
     }
 }
