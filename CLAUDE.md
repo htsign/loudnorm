@@ -80,7 +80,7 @@
     - tar にビルド機の所有者情報は入れず、項目を名前順に並べる（`--owner=0 --group=0 --numeric-owner --sort=name`）。
     - appimagetool と AppImage のランタイムは版を固定し、ダウンロードの sha256 を `build.yml` のマトリクスに書いて検証する。上げるときは両方更新する。
     - ランタイムは静的リンクで、glibc の下限を上げず、libfuse2 も要らない。
-- `main` 以外への push でも `ci.yml` が同じビルドとテストを全プラットフォームで実行する。ただし `src/`、`Cargo.toml`、`Cargo.lock`、`.github/workflows/build.yml` のどれも変わらない push（CI やドキュメントだけの変更）では実行しない。
+- `main` 以外への push でも `ci.yml` が同じビルドとテストを全プラットフォームで実行する。ただし `src/`、`build.rs`、`assets/`、`packaging/`、`Cargo.toml`、`Cargo.lock`、`.github/workflows/build.yml` のどれも変わらない push（CI やドキュメントだけの変更）では実行しない。
 - プルリクエストは、変更内容を表す適切なタイトルだけを付け、本文は空のまま作成する。
   - ただし Issue を起点にするときは、本文に `closes #<Issue の番号>` の行だけを書く。
     - 複数の Issue を閉じるときは、Issue ごとに 1 行ずつ書く。
