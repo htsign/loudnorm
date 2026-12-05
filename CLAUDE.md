@@ -19,6 +19,10 @@
 | `assets/` | アイコン（SVG 原画、.ico / .icns / .png） |
 | `tools/make_icons/` | アイコンを SVG から作り直す Rust 製ツール（resvg）。本体のビルドには含まれず、独自の `Cargo.toml` / `Cargo.lock` を持つ |
 | `packaging/` | 配布物の素材（Linux の `.desktop` と AppImage を作る `make-appimage.sh`、macOS の `Info.plist` の雛形） |
+| `about.toml` | 第三者ライセンス一覧を作る cargo-about の設定（許可するライセンス、ビルド依存と開発依存の除外） |
+| `about.hbs` | 第三者ライセンス一覧のテキストを出す Handlebars テンプレート（loudnorm 自身は一覧に載せない。版を上げても一覧が変わらないようにするため） |
+| `THIRD_PARTY_LICENSES.txt` | 依存クレートの第三者ライセンス一覧（cargo-about の生成物。手で直さない） |
+| `LICENSE` | loudnorm 自身のライセンス（MIT） |
 
 ## バージョンとリリース
 
@@ -160,6 +164,9 @@
 
 - `cargo test` で統計・設定まわりのユニットテストと、アイコン資産（`.ico` と `.icns` の各サイズ、256 px のエントリと `icon-256.png` の一致）の検査を実行する。
 - `python3 -m unittest discover -s .github/scripts -p 'test_*.py'` で、版の計算とバックポートのマージのスクリプト（`.github/scripts/`）をテストする。
+- 依存（`Cargo.toml` / `Cargo.lock`）、`about.toml`・`about.hbs`、cargo-about の版を変えたら、`THIRD_PARTY_LICENSES.txt` を作り直してコミットする（手順は `CONTRIBUTING.md`）。
+  - `about.toml` の `accepted` に足すとき、ライセンスを特定できない依存を `clarify` で補うときは、先にユーザーに確認する（生成の失敗を消すために自分で足さない）。
+  - `accepted` の順は、複数のライセンスから選べる依存（OR）でどれを選ぶかの優先順になる。足すときは末尾に置く。
 - 補正の結果は `--cli <フォルダ> [--apply]` で確かめられる（ラウドネス、タグ、サンプル数の比較）。
 - Windows 固有のコード（フォント、ダイアログ、コンソール、exe へのアイコン埋め込み、タイトルバー・タスクバーのアイコン）は Linux では確認できないため、その旨を明記する。
 - macOS の `.app` の組み立て（`otool`・`plutil`・`ditto`）は Linux では確認できず、CI で確かめる。x86_64 の AppImage は Linux で `make-appimage.sh` を実行して確かめられる（環境変数 `APPIMAGE_ARCH=x86_64` と、`build.yml` で固定している版の appimagetool・ランタイムが要る）。
