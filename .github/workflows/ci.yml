@@ -1,5 +1,5 @@
 # Branch pushes: build and test every platform (same jobs as a release, without publishing), only when
-# the push changes the code, its dependencies or the build itself; CI- or docs-only pushes skip it.
+# the push changes the code, its assets, its dependencies or the build itself; CI- or docs-only pushes skip it.
 # Pull requests: compare the version in Cargo.toml with the base branch (every PR bumps from it), and test the scripts in .github/scripts.
 # develop -> main pull requests: also preview the release notes the merge will publish.
 name: CI
@@ -9,6 +9,9 @@ on:
     branches-ignore: [main]
     paths:
       - src/**
+      - build.rs
+      - assets/**
+      - packaging/**
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/build.yml
