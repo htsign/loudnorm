@@ -1195,7 +1195,7 @@ impl eframe::App for App {
                 }
                 ui.add_space(6.0);
             });
-            egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 ui.add_space(6.0);
                 self.settings_ui(ui, busy);
                 ui.add_space(12.0);
