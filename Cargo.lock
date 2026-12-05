@@ -1110,7 +1110,6 @@ dependencies = [
  "bytemuck",
  "ecolor",
  "emath",
- "epaint_default_fonts",
  "font-types",
  "harfrust",
  "log",
@@ -1125,12 +1124,6 @@ dependencies = [
  "unicode-segmentation",
  "vello_cpu",
 ]
-
-[[package]]
-name = "epaint_default_fonts"
-version = "0.37.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfc1cc505827f4c23eedc297975a0fd038268d41293f389dd8ff3b574aefab19"
 
 [[package]]
 name = "equivalent"
@@ -2012,12 +2005,13 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "loudnorm"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "ebur128",
  "eframe",
  "egui_extras",
+ "egui_system_font_provider",
  "flate2",
  "lofty",
  "rayon",
@@ -2032,6 +2026,7 @@ dependencies = [
  "ureq",
  "walkdir",
  "windows-sys 0.61.2",
+ "winit",
  "winresource",
  "zip",
 ]

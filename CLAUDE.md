@@ -113,7 +113,15 @@
     - この差は許容する。
   - Wayland ではウィンドウのアイコンを `with_icon` でなく、app_id（`loudnorm`）に一致する `.desktop` ファイルから決める。
     - 配布物に同梱する `loudnorm.desktop`（元は `packaging/linux/loudnorm.desktop`）には `StartupWMClass=loudnorm` を書く。
-- 日本語 UI フォントを 1 つだけ選んで最優先にする（Yu Gothic UI → Meiryo UI → MS UI Gothic の順）。英字用の既定フォントと混在させるとベースラインがずれる。
+- 画面（egui）のフォントは OS のものだけを使い、egui の既定フォントは実行ファイルに埋め込まない（eframe の `default_fonts` を外す。ライセンス表記の要るフォントを同梱しないため）。
+  - 日本語 UI フォントを 1 つだけ選んで最優先にする（Yu Gothic UI → Meiryo UI → MS UI Gothic の順）。別の英字用フォントと混在させるとベースラインがずれる。
+    - 決め打ちの場所（macOS のヒラギノ角ゴシック、Linux の Noto Sans CJK を含む）に見つからなければ、OS のフォールバックに「あ」を日本語（`ja`）で問い合わせたフォントを選ぶ（`egui_system_font_provider`）。
+    - どちらも無ければ、フォントは設定せず eframe の `system_fonts` に任せる（最初に見つかったフォントが基準になり、先に描く文字で行の高さが変わりうる）。
+  - 選んだフォントに無い文字（`⚠` `✔` など）は、eframe の `system_fonts` が OS から補う。
+  - eframe の既定 feature のうち `default_fonts` 以外は明示して残す。
+    - `winit/default` は外から指定できないため、同じ feature を得る `winit` を直接の依存に足している（Wayland でアプリ側が描くウィンドウ枠にタイトルを出す `wayland-csd-adwaita` のため。`libwayland` の動的な読み込みは、`clipboard` から有効になる）。
+      - `wayland-csd-adwaita` は、タイトル用の予備のフォント（Cantarell、OFL 1.1）を Linux 版に埋め込む（画面の描画には使わない。例外として許容する）。
+      - eframe を上げるときは、eframe の `[features] default` と eframe が使う winit の版を確かめ、`Cargo.toml` の feature の一覧と `winit` の版を合わせる（版がずれると winit が 2 つ入り、`wayland-csd-adwaita` が効かなくなる）。
 - 一覧はフォルダとファイル名を別の列にし、長い名前は中間を省略する（`abc…xyz`）。ツールチップにはその列の省略前の値を出す。
 - 設定欄が長くなっても適用ボタンは常に見える位置に置く。
 - 画面の設定値（ffmpeg の場所、方法、許容幅、目標、ピーク上限、再エンコード設定、並列数、出力、更新日時の保持、ウィンドウサイズ、列幅、グラフの表示など）は `settings.ini` に保存し、次回起動時に読み込む。新しい設定を足すときも同様にする。
