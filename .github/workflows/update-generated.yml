@@ -1,0 +1,245 @@
+# Keeps the generated files of the repository up to date: THIRD_PARTY_LICENSES.txt, made from the dependencies with cargo-about.
+# On every push to main or develop (and on demand for those two) it makes them again, and when that changes them:
+# - main and develop only take pull requests (repository ruleset), so the commit goes onto a temporary branch, a pull request
+#   is opened from it, and it is merged with a merge commit, as the backport workflow does.
+# - After a merge into main, the Backport workflow is started by a job of its own (it alone has the permission to start workflows),
+#   so that the commit reaches develop (a merge made with GITHUB_TOKEN does not start the push workflows, Backport included).
+# Other branches are left alone: a commit made here would not start the pull request checks (ci.yml) again.
+# Pushes and merges made with GITHUB_TOKEN do not start workflows, so the commits made here never start this workflow (or ci.yml)
+# again. They change no file under .github/workflows, so GITHUB_TOKEN is allowed to push them.
+# Needs the repository setting "Allow GitHub Actions to create and approve pull requests" (Settings > Actions > General).
+name: Update generated files
+
+on:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+# A run waits for the earlier run on the same branch instead of cancelling it (it may be in the middle of a merge).
+concurrency:
+  group: update-generated-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  update:
+    # workflow_dispatch can also pick another branch or a tag.
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    # Set only by a merge into main: the backport job below starts Backport for it.
+    outputs:
+      merged_into_main: ${{ steps.commit.outputs.merged_into_main }}
+    steps:
+      # The commit that was pushed (also when the branch has moved on since).
+      - uses: actions/checkout@v7
+
+      # cargo-about runs cargo, so the toolchain is set up here instead of relying on what the runner image happens to ship.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: ./.github/actions/install-cargo-about
+
+      # Writes each generated file into the working tree and lists, in the output "files", those that changed.
+      # cargo-about downloads the crates it reads by itself, so no cargo fetch is needed.
+      - name: Generate
+        id: generate
+        run: |
+          # The condition of the job compares without regard to case ("Main" passes it), but branch names are case sensitive.
+          if [[ "$GITHUB_REF" != refs/heads/main && "$GITHUB_REF" != refs/heads/develop ]]; then
+            echo "::notice::$GITHUB_REF is neither main nor develop, so nothing is done."
+            echo "files=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          generated=(THIRD_PARTY_LICENSES.txt)
+          cargo about generate --locked --fail --output-file "$RUNNER_TEMP/THIRD_PARTY_LICENSES.txt" about.hbs
+          cp -- "$RUNNER_TEMP/THIRD_PARTY_LICENSES.txt" THIRD_PARTY_LICENSES.txt
+
+          # The files keep the CRLF line ends of some license texts (see .gitattributes), so git compares them byte for byte.
+          changed=$(git status --porcelain -- "${generated[@]}" | cut --characters=4-)
+          echo "files=${changed//$'\n'/ }" >> "$GITHUB_OUTPUT"
+          if [[ -z "$changed" ]]; then
+            echo "The generated files are up to date."
+            {
+              echo "## Update generated files"
+              echo
+              echo "No change: ${generated[*]} is up to date."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            git diff --stat -- "${generated[@]}"
+          fi
+
+      # No push or merge here overwrites anything (there is no force push). When the branch has moved on, nothing is merged;
+      # a later push to the branch makes the files again from the newer commit (a push made with GITHUB_TOKEN does not start this
+      # workflow, so after such a push the files may stay as they are until the next push).
+      - name: Commit the change
+        id: commit
+        if: steps.generate.outputs.files != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          FILES: ${{ steps.generate.outputs.files }}
+        run: |
+          # Text for a workflow command (::warning:: and the like) on one line.
+          escape() {
+            local s=$1
+            s=${s//'%'/'%25'}
+            s=${s//$'\r'/'%0D'}
+            s=${s//$'\n'/'%0A'}
+            printf '%s' "$s"
+          }
+          # The commit a branch points at on origin; nothing when the branch does not exist there.
+          # The message goes to stderr: stdout is the commit that the caller reads.
+          # ls-remote matches the end of the name too (x/refs/heads/main for main), so only the line of exactly this branch is taken.
+          tip_of() {
+            local remote sha ref
+            remote=$(git ls-remote --heads origin "refs/heads/$1") || { echo "::error::Could not read $1 on origin." >&2; return 1; }
+            while IFS=$'\t' read -r sha ref; do
+              if [[ "$ref" == "refs/heads/$1" ]]; then
+                printf '%s' "$sha"
+                return 0
+              fi
+            done <<< "$remote"
+          }
+          summary() {
+            {
+              echo "## Update generated files"
+              echo
+              printf '%s\n' "$@"
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+          # The branch is not at the pushed commit any more: leave the files to a later push.
+          moved() {
+            echo "::warning::$BRANCH no longer points at $SHA ($1), so nothing is merged there; a later push to $BRANCH makes the files again."
+            summary "Skipped: \`$BRANCH\` no longer points at \`$SHA\` ($1)." "" "A later push to \`$BRANCH\` makes the files again."
+          }
+
+          read -r -a files <<< "$FILES"
+          printf -v list '%s, ' "${files[@]}"
+          title="Update ${list%, }"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- "${files[@]}"
+          git commit --quiet --message "$title"
+          commit=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+
+          tip=$(tip_of "$BRANCH")
+          if [[ "$tip" != "$SHA" ]]; then
+            moved "${tip:-deleted}"
+            exit 0
+          fi
+
+          # The branch is named after the branch and the commit it was cut from, so that a run for a newer commit never has to
+          # overwrite the branch of an older one.
+          tmp="auto/update-generated/$BRANCH-${SHA:0:12}"
+          head=$commit
+          existing=$(tip_of "$tmp")
+          if [[ -n "$existing" ]]; then
+            # A rerun, or a branch somebody else pushed. Fetch it by its name, not relying on what checkout fetched.
+            git fetch --quiet origin "refs/heads/$tmp"
+            if [[ "$(git rev-list --parents --max-count=1 "$existing")" == "$existing $SHA" ]] &&
+              [[ "$(git rev-parse "$existing^{tree}")" == "$tree" ]]; then
+              head=$existing
+              echo "::notice::$tmp already holds this change and is reused."
+            else
+              echo "::warning::$tmp already exists on origin with other contents, so it is not overwritten and nothing is merged into $BRANCH."
+              summary "Skipped: the branch \`$tmp\` already exists on origin with other contents (somebody may have pushed to it), so it was not overwritten."
+              exit 0
+            fi
+          elif ! push_err=$(git push origin "HEAD:refs/heads/$tmp" 2>&1); then
+            echo "::error::Pushing $tmp failed: $(escape "$push_err")"
+            exit 1
+          fi
+
+          # A rerun finds the pull request it opened before.
+          pr=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" --raw-field head="$GITHUB_REPOSITORY_OWNER:$tmp" --raw-field state=open --jq '.[0].number // empty')
+          if [[ -z "$pr" ]]; then
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls" --raw-field head="$tmp" --raw-field base="$BRANCH" --raw-field title="$title" --raw-field body='' --jq .number)
+          fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/pull/$pr"
+
+          # GitHub works out whether a new pull request can be merged after it was opened, and refuses to merge before that.
+          mergeable=null
+          for attempt in $(seq 1 30); do
+            mergeable=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq '.mergeable | tostring')
+            if [[ "$mergeable" != null || "$attempt" == 30 ]]; then
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$mergeable" == null ]]; then
+            echo "::error::GitHub did not say within a minute whether $url can be merged; it is left open."
+            exit 1
+          fi
+
+          # GitHub merges the head into the branch as it is now, so after a push to the branch the result would be a combination
+          # that this run did not make. (A push in the moments between this check and the merge cannot be excluded.)
+          now=$(tip_of "$BRANCH") || { echo "::error::Could not check $BRANCH before merging $url, so it is left open; a rerun picks it up again while $BRANCH has not moved on."; exit 1; }
+          if [[ "$now" != "$SHA" ]]; then
+            moved "${now:-deleted}"
+            gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" --raw-field body="$BRANCH moved on, so this is not merged; a later push to $BRANCH makes the files again." > /dev/null &&
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" --raw-field state=closed > /dev/null &&
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$tmp" > /dev/null ||
+              echo "::warning::Could not close $url and delete $tmp."
+            exit 0
+          fi
+          if [[ "$mergeable" != true ]]; then
+            echo "::error::$url cannot be merged; it is left open."
+            exit 1
+          fi
+
+          # A merge commit, never squash or rebase, as for every pull request that is merged by a workflow here.
+          # sha makes the API refuse if the pull request moved on after the check above.
+          if ! merged=$(gh api --method PUT "repos/$GITHUB_REPOSITORY/pulls/$pr/merge" --raw-field merge_method=merge --raw-field sha="$head" 2>&1); then
+            echo "::error::Merging $url failed, so it is left open: $(escape "$merged")"
+            exit 1
+          fi
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$tmp" > /dev/null || echo "::warning::Could not delete $tmp."
+          if [[ "$BRANCH" == main ]]; then
+            echo "merged_into_main=true" >> "$GITHUB_OUTPUT"
+          fi
+          summary "Merged $url into \`$BRANCH\`: $title."
+
+  # A merge made with GITHUB_TOKEN does not start Backport (it runs on push), but workflow_dispatch is the exception, so it is started
+  # here, to bring the commit into develop before the lists of the two branches drift apart. This is a job of its own so that the
+  # permission to start workflows is not given to the steps above, which run other people's code (the toolchain, cargo-about), and
+  # so that "Re-run failed jobs" after a failure here runs only this job: the merge is not made again, the output above is kept.
+  backport:
+    needs: update
+    if: needs.update.outputs.merged_into_main == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Start Backport
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! start_err=$(gh workflow run backport.yml --repo "$GITHUB_REPOSITORY" --ref main 2>&1); then
+            # Text for a workflow command (::error:: and the like) on one line.
+            start_err=${start_err//'%'/'%25'}
+            start_err=${start_err//$'\r'/'%0D'}
+            start_err=${start_err//$'\n'/'%0A'}
+            echo "::error::Could not start the Backport workflow: $start_err"
+            {
+              echo "## Start Backport"
+              echo
+              echo "Could not start the Backport workflow, so the commit is not in \`develop\` yet: run Backport on \`main\` by hand."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          {
+            echo "## Start Backport"
+            echo
+            echo "Started the Backport workflow, which merges \`main\` back into \`develop\`."
+          } >> "$GITHUB_STEP_SUMMARY"
