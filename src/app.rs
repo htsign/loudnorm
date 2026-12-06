@@ -116,6 +116,7 @@ pub struct App {
     win_w: f32,
     win_h: f32,
     win_max: bool,
+    log_h: f32,
     col_w: Vec<f32>,
     only_changes: bool,
     confirm: bool,
@@ -493,6 +494,7 @@ impl App {
             win_w: st.window_width,
             win_h: st.window_height,
             win_max: st.window_maximized,
+            log_h: st.log_height,
             col_w: st.column_widths.clone(),
             saved: st,
             only_changes: false,
@@ -630,6 +632,7 @@ impl App {
             window_width: self.win_w,
             window_height: self.win_h,
             window_maximized: self.win_max,
+            log_height: self.log_h,
             column_widths: self.col_w.clone(),
         }
     }
@@ -1202,7 +1205,7 @@ impl eframe::App for App {
             });
         });
 
-        egui::Panel::bottom("log").resizable(false).default_size(90.0).show(ui, |ui| {
+        egui::Panel::bottom("log").resizable(false).default_size(self.log_h).show(ui, |ui| {
             egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
                 for l in &self.sh.lock().unwrap().log {
                     ui.label(RichText::new(l).small());

@@ -39,6 +39,8 @@ pub struct Settings {
     pub window_width: f32,
     pub window_height: f32,
     pub window_maximized: bool,
+    /// Height of the bottom log pane, in logical pixels.
+    pub log_height: f32,
     /// Widths of the resizable table columns (folder … action), in logical pixels.
     pub column_widths: Vec<f32>,
 }
@@ -76,6 +78,7 @@ impl Default for Settings {
             window_width: 1280.0,
             window_height: 820.0,
             window_maximized: false,
+            log_height: 90.0,
             column_widths: DEFAULT_COLUMN_WIDTHS.to_vec(),
         }
     }
@@ -340,6 +343,7 @@ mod tests {
             window_width: 1500.0,
             window_height: 900.0,
             window_maximized: true,
+            log_height: 90.0,
             column_widths: vec![200.5, 300.0, 50.0, 70.0, 66.0, 58.0, 60.0, 140.0],
         };
         let (r, bad) = Settings::from_ini(&s.to_ini());
