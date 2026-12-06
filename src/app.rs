@@ -1205,13 +1205,26 @@ impl eframe::App for App {
             });
         });
 
-        egui::Panel::bottom("log").resizable(false).default_size(self.log_h).show(ui, |ui| {
-            egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+        // The pane's size range is its outer size, so the lowest height is two log lines plus the panel frame's margins
+        // and the separator line that egui reserves along the edge facing the other panels.
+        let line = ui.text_style_height(&egui::TextStyle::Small);
+        let frame_h = egui::Frame::side_top_panel(ui.style()).total_margin().sum().y + ui.visuals().widgets.noninteractive.bg_stroke.width.round();
+        let min_log = line * 2.0 + ui.spacing().item_spacing.y + frame_h;
+        // min_size comes after default_size: default_size lowers the minimum to the default when the default is smaller.
+        let log_pane = egui::Panel::bottom("log").resizable(true).default_size(self.log_h).min_size(min_log).show(ui, |ui| {
+            // Do not shrink to fit the log lines: the pane keeps the height the user dragged it to, and the scrollbar stays at its right edge.
+            // The scroll area's own minimum height is 64 px, so lower it to let the pane go down to its two-line minimum.
+            egui::ScrollArea::vertical().auto_shrink(false).min_scrolled_height(0.0).stick_to_bottom(true).show(ui, |ui| {
                 for l in &self.sh.lock().unwrap().log {
                     ui.label(RichText::new(l).small());
                 }
             });
         });
+        // A pane squeezed by a small window is saved as it is, down to the pane's minimum, because egui itself keeps that height.
+        // Like win_w / win_h, not recorded while the window reports itself minimized.
+        if mind != Some(true) {
+            self.log_h = log_pane.response.rect.height().round();
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             let mut s = self.sh.lock().unwrap();
