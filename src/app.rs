@@ -1202,7 +1202,7 @@ impl eframe::App for App {
             });
         });
 
-        egui::Panel::bottom("log").resizable(true).default_size(90.0).show(ui, |ui| {
+        egui::Panel::bottom("log").resizable(false).default_size(90.0).show(ui, |ui| {
             egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
                 for l in &self.sh.lock().unwrap().log {
                     ui.label(RichText::new(l).small());
