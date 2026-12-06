@@ -79,21 +79,22 @@
     - 例: `main` が 0.4.0 のとき、アイコンの調整 → 0.4.1、配布形式の変更 → 0.4.2、自己更新の追加 → 0.5.0。リリースは 0.5.0 だが、0.4.x を経た上でのマイナー更新として扱う。
     - 理由: 版の数字から変更の数が分かるようにするため（0.5.2 なら、0.5.0 の後に修正が 2 件あったと分かる）。
   - CI やドキュメントだけの変更では上げなくてよい。
-    - `about.toml`・`about.hbs` は CI・ドキュメントに含めない（これらが変わる変更ではパッチを上げる）。
+    - `about.toml`・`about.hbs` は CI・ドキュメントに含めない（配布物に入る一覧が変わるため、これらが変わる変更ではパッチを上げる）。
   - CI はプルリクエストのマージ結果の版を向き先のブランチの版と比べ、同じなら警告、下がっていればエラーにする。`develop` → `main` で同じならエラーにする。
   - プルリクエストでは、CI が `.github/scripts` の unittest も実行する。
 - `main` に push され、その版のリリースがまだなければ `release.yml` が全プラットフォームをビルドして `v<version>` を Releases に登録する。`develop` → `main` のプルリクエストでは、マージ時に出るリリースノートの下書きを CI のジョブサマリーに出す。
 - 配布対象は最低限 Windows x64 と Linux x64。加えて Windows ARM64、Linux ARM64、macOS（Intel / Apple シリコン）も出す。Linux は cargo-zigbuild で glibc 2.17 を下限にリンクし、ランナーの Ubuntu の版に依存させない（CI で必要な glibc の版を検査する）。
-- 配布形式は OS ごとに決まっている（ファイル名は `loudnorm-v<version>-<target>.<拡張子>`）。
-  - Windows: exe と README の zip。
-  - macOS: `loudnorm.app`（`packaging/macos/Info.plist` の雛形に版と最低 OS 版を埋め、`assets/icon.icns` を入れる）と README を `ditto` で zip にしたもの。Developer ID の署名・公証はしない（ad-hoc 署名のみ）。
+- 配布形式は OS ごとに決まっていて、ファイル名は `loudnorm-v<version>-<target>.<拡張子>`、README の隣に `licenses/`（`LICENSE` と、`build.yml` が梱包時に生成した `THIRD_PARTY_LICENSES.txt`。コミット済みの一覧は使わない）を置く。
+  - Windows: exe・README・`licenses/` の zip。
+  - macOS: `loudnorm.app`（`packaging/macos/Info.plist` の雛形に版と最低 OS 版を埋め、`assets/icon.icns` を入れる）と README と `licenses/` を `ditto` で zip にしたもの。Developer ID の署名・公証はしない（ad-hoc 署名のみ）。
   - Linux: AppImage（`packaging/linux/make-appimage.sh`）を入れた tar.gz（zip だと展開ツールによっては実行権限が落ちるため）。AppDir は仕様どおり `AppRun`・`.desktop`・アイコン・`.DirIcon`（アイコンへのシンボリックリンク）を持つ。
-    - 中身は `loudnorm-v<version>-<target>/` に `loudnorm.AppImage` と README。
+    - 中身は `loudnorm-v<version>-<target>/` に `loudnorm.AppImage`、README、`licenses/`。
     - AppImage の名前に版を入れない（同じ場所で差し替えれば、`<AppImage>.config` が版をまたいで変わらないため）。
     - tar にビルド機の所有者情報は入れず、項目を名前順に並べる（`--owner=0 --group=0 --numeric-owner --sort=name`）。
     - appimagetool と AppImage のランタイムは版を固定し、ダウンロードの sha256 を `build.yml` のマトリクスに書いて検証する。上げるときは両方更新する。
     - ランタイムは静的リンクで、glibc の下限を上げず、libfuse2 も要らない。
-- `main` 以外への push でも `ci.yml` が同じビルドとテストを全プラットフォームで実行する。ただし `src/`、`build.rs`、`assets/`、`packaging/`、`Cargo.toml`、`Cargo.lock`、`.github/workflows/build.yml` のどれも変わらない push（CI やドキュメントだけの変更）では実行しない。
+- `main` 以外への push でも `ci.yml` が同じビルドとテストを全プラットフォームで実行する。ただし `src/`、`build.rs`、`assets/`、`packaging/`、`Cargo.toml`、`Cargo.lock`、`about.toml`、`about.hbs`、`.gitattributes`、`.github/actions/`、`.github/workflows/build.yml` のどれも変わらない push（CI やドキュメントだけの変更など）では実行しない。
+  - この条件は版を上げるかどうかを決めない（版は上の規則による）。
 - プルリクエストは、変更内容を表す適切なタイトルだけを付け、本文は空のまま作成する。
   - ただし Issue を起点にするときは、本文に `closes #<Issue の番号>` の行だけを書く。
     - 複数の Issue を閉じるときは、Issue ごとに 1 行ずつ書く。
@@ -181,7 +182,7 @@
 
 - `cargo test` で統計・設定まわりのユニットテストと、アイコン資産（`.ico` と `.icns` の各サイズ、256 px のエントリと `icon-256.png` の一致）の検査を実行する。
 - `python3 -m unittest discover -s .github/scripts -p 'test_*.py'` で、版の計算とバックポートのマージのスクリプト（`.github/scripts/`）をテストする。
-- 依存（`Cargo.toml` / `Cargo.lock`）、`about.toml`・`about.hbs`、cargo-about の版を変えると、`THIRD_PARTY_LICENSES.txt` は古くなる。
+- 依存（`Cargo.toml` / `Cargo.lock`）、`about.toml`・`about.hbs`、cargo-about の版を変えると、リポジトリの `THIRD_PARTY_LICENSES.txt` は古くなる（配布物の一覧は梱包時に `build.yml` が作るので古くならない）。
   - `update-generated.yml` が、`main`・`develop` への push ごと（と手動実行）に一覧を作り直し、変わっていれば一時ブランチから PR を出して、マージコミットで自動でマージする。
     - 手で（エージェントも）作り直してコミットする必要はない（確かめたいときの手順は `CONTRIBUTING.md`）。
     - 作業ブランチにはコミットしない（コミットが PR の head になると、そこで CI が走らないため）。

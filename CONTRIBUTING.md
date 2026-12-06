@@ -26,6 +26,8 @@ loudnorm --cli <フォルダ> [--method reencode|lossless|tags] [--tol 1.0] [--m
 - `main` にマージした後は、CI が Backport を起動して `develop` に戻します。
 - Backport の自動マージなど、`GITHUB_TOKEN` によるマージではワークフローが起動しないため、そのブランチの一覧は次の push まで古いことがあります。
 
+配布ファイルの `licenses/` に入る `THIRD_PARTY_LICENSES.txt` は、コミット済みのものではなく、`.github/workflows/build.yml` の `licenses` ジョブがビルドのたびに作ったものです（同じ cargo-about と同じ引数）。依存や `about.toml`・`about.hbs` を変えた変更では、そのビルドが作る一覧も変わります。
+
 cargo-about は、CI と同じ版 0.9.3 を使います。版を上げるときは、`.github/actions/install-cargo-about/action.yml` の版と sha256、下の `cargo install` のコマンドの版も直してください。sha256 は、配布ファイル `cargo-about-<版>-x86_64-unknown-linux-musl.tar.gz` のものです。
 
 手元で作り直して確かめたいときは、次のようにします。
