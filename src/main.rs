@@ -234,4 +234,172 @@ mod tests {
             assert_eq!(*png, ICON_PNG, "{want} must be the window icon");
         }
     }
+
+    // A font embedded in the binary would need a license notice; the on-screen fonts come from the OS.
+    // Only `vendor/` is checked: the sources of dependencies from crates.io are not in the repository.
+    const FONT_EXTENSIONS: [&str; 5] = ["ttf", "otf", "ttc", "woff", "woff2"];
+
+    // First four bytes of TrueType / OpenType / TrueType Collection / WOFF / WOFF2 files.
+    const FONT_MAGICS: [&[u8; 4]; 6] = [b"\x00\x01\x00\x00", b"OTTO", b"true", b"ttcf", b"wOFF", b"wOF2"];
+
+    /// Whether the bytes start with the magic of a font file, whatever the file is called.
+    fn has_font_magic(bytes: &[u8]) -> bool {
+        bytes.len() >= 4 && FONT_MAGICS.iter().any(|m| bytes[..4] == **m)
+    }
+
+    fn vendor_files() -> Vec<std::path::PathBuf> {
+        walkdir::WalkDir::new(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor"))
+            .into_iter()
+            .map(|e| e.expect("vendor/ must be readable"))
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.into_path())
+            .collect()
+    }
+
+    /// Whether the Rust source has an `include_bytes!` of a font file, wherever it breaks lines or puts spaces.
+    fn embeds_font(source: &str) -> bool {
+        let compact: String = source.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+        compact.split("include_bytes!(").skip(1).any(|rest| {
+            // A raw string is `r"..."` or `r#"..."#` with any number of `#`; a normal string has no prefix.
+            let (hashes, body) = match rest.strip_prefix('r') {
+                Some(raw) => {
+                    let body = raw.trim_start_matches('#');
+                    (&raw[..raw.len() - body.len()], body)
+                }
+                None => ("", rest),
+            };
+            let Some(body) = body.strip_prefix('"') else { return false };
+            let path = body.split(&format!("\"{hashes}")).next().unwrap_or_default();
+            FONT_EXTENSIONS.iter().any(|f| path.ends_with(&format!(".{f}")))
+        })
+    }
+
+    #[test]
+    fn vendored_crates_have_no_font_files() {
+        let is_font = |path: &std::path::Path| {
+            let by_extension = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| FONT_EXTENSIONS.iter().any(|f| e.eq_ignore_ascii_case(f)));
+            let bytes = std::fs::read(path).expect("vendored files must be readable");
+            by_extension || has_font_magic(&bytes)
+        };
+
+        let fonts: Vec<_> = vendor_files().into_iter().filter(|p| is_font(p)).collect();
+
+        assert!(fonts.is_empty(), "font files under vendor/: {fonts:?}");
+    }
+
+    #[test]
+    fn the_magics_of_truetype_opentype_ttc_and_woff_are_detected() {
+        for magic in [&b"\x00\x01\x00\x00"[..], b"OTTO", b"true", b"ttcf", b"wOFF", b"wOF2"] {
+            let mut bytes = magic.to_vec();
+            bytes.extend_from_slice(b"rest of the file");
+
+            assert!(has_font_magic(&bytes), "{magic:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_a_font_are_not_detected_by_magic() {
+        assert!(!has_font_magic(b"# README\n"));
+        assert!(!has_font_magic(b"OTT"));
+        assert!(!has_font_magic(b""));
+        assert!(!has_font_magic(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn vendored_sources_do_not_embed_fonts() {
+        let embedding: Vec<_> = vendor_files()
+            .into_iter()
+            .filter(|p| p.extension().is_some_and(|e| e == "rs"))
+            .filter(|p| embeds_font(&std::fs::read_to_string(p).expect("vendored sources must be UTF-8")))
+            .collect();
+
+        assert!(embedding.is_empty(), "sources under vendor/ that embed a font: {embedding:?}");
+    }
+
+    #[test]
+    fn include_bytes_of_a_font_is_detected_on_one_line() {
+        assert!(embeds_font("static F: &[u8] = include_bytes!(\"../fonts/Cantarell-Regular.ttf\");"));
+    }
+
+    #[test]
+    fn include_bytes_of_a_font_is_detected_across_lines() {
+        assert!(embeds_font("static F: &[u8] = include_bytes!(\n    \"../fonts/Cantarell-Regular.TTF\"\n);"));
+    }
+
+    #[test]
+    fn include_bytes_of_a_font_is_detected_in_raw_strings() {
+        assert!(embeds_font("static F: &[u8] = include_bytes!(r\"../fonts/Cantarell-Regular.ttf\");"));
+        assert!(embeds_font("static F: &[u8] = include_bytes!(r#\"../fonts/Cantarell-Regular.ttf\"#);"));
+        assert!(embeds_font("static F: &[u8] = include_bytes!(\n    r##\"../fonts/Cantarell-Regular.otf\"##\n);"));
+    }
+
+    #[test]
+    fn include_bytes_of_a_non_font_is_not_detected() {
+        assert!(!embeds_font("static D: &[u8] = include_bytes!(\"../data/table.bin\"); // not a .ttf"));
+    }
+
+    /// Problems that would let the crates.io `sctk-adwaita` (which embeds Cantarell) back in, from the text of a Cargo.lock.
+    /// Lines are compared one by one so that CRLF checkouts (Windows autocrlf) work as well.
+    fn sctk_adwaita_lock_problems(lock: &str) -> Vec<String> {
+        let mut problems = Vec::new();
+        let mut sections: Vec<Vec<&str>> = Vec::new();
+        for line in lock.lines() {
+            if line.starts_with("[[") {
+                sections.push(Vec::new());
+            }
+            if let Some(section) = sections.last_mut() {
+                section.push(line);
+            }
+        }
+
+        if sections.iter().any(|s| s[0] == "[[patch.unused]]") {
+            problems.push("[[patch.unused]] exists: a [patch] entry is not used".to_string());
+        }
+        let ours: Vec<_> = sections.iter().filter(|s| s[0] == "[[package]]" && s.contains(&"name = \"sctk-adwaita\"")).collect();
+        if ours.is_empty() {
+            problems.push("sctk-adwaita is not in the lock file".to_string());
+        }
+        if ours.iter().any(|s| s.iter().any(|l| l.starts_with("source = "))) {
+            problems.push("sctk-adwaita comes from a registry, not from vendor/".to_string());
+        }
+        problems
+    }
+
+    #[test]
+    fn sctk_adwaita_comes_only_from_the_vendored_fork() {
+        let lock = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock")).expect("Cargo.lock must be readable");
+
+        assert_eq!(sctk_adwaita_lock_problems(&lock), Vec::<String>::new());
+    }
+
+    #[test]
+    fn sctk_adwaita_from_a_registry_is_reported() {
+        let lock = "[[package]]\nname = \"sctk-adwaita\"\nversion = \"0.10.1\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+
+        assert_eq!(sctk_adwaita_lock_problems(lock), ["sctk-adwaita comes from a registry, not from vendor/"]);
+    }
+
+    #[test]
+    fn a_lock_without_sctk_adwaita_is_reported() {
+        let lock = "[[package]]\nname = \"winit\"\nversion = \"0.30.13\"\n";
+
+        assert_eq!(sctk_adwaita_lock_problems(lock), ["sctk-adwaita is not in the lock file"]);
+    }
+
+    #[test]
+    fn an_unused_patch_entry_is_reported() {
+        let lock = "[[package]]\nname = \"sctk-adwaita\"\nversion = \"0.10.1\"\n\n[[patch.unused]]\nname = \"sctk-adwaita\"\nversion = \"0.10.1\"\n";
+
+        assert_eq!(sctk_adwaita_lock_problems(lock), ["[[patch.unused]] exists: a [patch] entry is not used"]);
+    }
+
+    #[test]
+    fn a_vendored_sctk_adwaita_with_crlf_line_endings_passes() {
+        let lock = "[[package]]\r\nname = \"sctk-adwaita\"\r\nversion = \"0.10.1\"\r\ndependencies = [\r\n \"log\",\r\n]\r\n";
+
+        assert_eq!(sctk_adwaita_lock_problems(lock), Vec::<String>::new());
+    }
 }

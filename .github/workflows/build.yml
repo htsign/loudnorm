@@ -109,6 +109,11 @@ jobs:
       - name: Test
         run: cargo test --locked --release --target ${{ matrix.target }}
 
+      # vendor/sctk-adwaita is not a workspace member, so the step above does not run its tests. It is built for Linux only (Wayland).
+      - name: Test vendor/sctk-adwaita
+        if: runner.os == 'Linux'
+        run: cargo test --locked --release --target ${{ matrix.target }} --package sctk-adwaita
+
       - name: Install cargo-zigbuild
         if: matrix.glibc
         run: |

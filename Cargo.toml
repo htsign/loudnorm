@@ -36,6 +36,16 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }
 
+# winit's wayland-csd-adwaita pulls in sctk-adwaita, whose title text renderer embeds a fallback font (Cantarell, OFL 1.1).
+# vendor/sctk-adwaita is the published 0.10.1 (upstream commit d5f343c45c04d4a026db57f76760819b7325db00) without it
+# (no title text if the OS font can't be loaded), so that no font is embedded.
+# winit 0.30's other choices are not taken: wayland-csd-adwaita-notitle draws no title text at all, and wayland-csd-adwaita-crossfont
+# can't be used as it is (the fontconfig bindings of crossfont and egui_system_font_provider conflict, so two forks would be needed).
+# Remove this when eframe moves to winit 0.31 and a title renderer without an embedded font can be chosen there
+# (e.g. winit's wayland-csd-adwaita-cosmic-text); sctk-adwaita 0.12.0's ab_glyph and skrifa renderers embed Cantarell too.
+[patch.crates-io]
+sctk-adwaita = { path = "vendor/sctk-adwaita" }
+
 [profile.release]
 opt-level = 3
 strip = true
