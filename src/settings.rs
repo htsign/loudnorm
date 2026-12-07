@@ -39,6 +39,8 @@ pub struct Settings {
     pub window_width: f32,
     pub window_height: f32,
     pub window_maximized: bool,
+    /// Height of the bottom log pane, in logical pixels.
+    pub log_height: f32,
     /// Widths of the resizable table columns (folder … action), in logical pixels.
     pub column_widths: Vec<f32>,
 }
@@ -76,6 +78,7 @@ impl Default for Settings {
             window_width: 1280.0,
             window_height: 820.0,
             window_maximized: false,
+            log_height: 90.0,
             column_widths: DEFAULT_COLUMN_WIDTHS.to_vec(),
         }
     }
@@ -169,6 +172,8 @@ impl Settings {
              width = {}\n\
              height = {}\n\
              maximized = {}\n\
+             ; 下部のログ欄の高さ（論理ピクセル）\n\
+             log_height = {}\n\
              ; 上部のグラフの表示: dots（各曲の点）| density（分布曲線）\n\
              graph = {}\n\
              \n\
@@ -196,6 +201,7 @@ impl Settings {
             self.window_width,
             self.window_height,
             self.window_maximized,
+            self.log_height,
             if self.density { "density" } else { "dots" },
             self.column_widths.iter().map(|w| format!("{w}")).collect::<Vec<_>>().join(", "),
         )
@@ -271,6 +277,7 @@ impl Settings {
         take!("window.width", s.window_width, size);
         take!("window.height", s.window_height, size);
         take!("window.maximized", s.window_maximized, b);
+        take!("window.log_height", s.log_height, |v: &str| v.parse::<f32>().ok().filter(|x| (20.0..=20000.0).contains(x)));
         take!("window.graph", s.density, |v: &str| match v {
             "dots" => Some(false),
             "density" => Some(true),
@@ -340,6 +347,7 @@ mod tests {
             window_width: 1500.0,
             window_height: 900.0,
             window_maximized: true,
+            log_height: 200.0,
             column_widths: vec![200.5, 300.0, 50.0, 70.0, 66.0, 58.0, 60.0, 140.0],
         };
         let (r, bad) = Settings::from_ini(&s.to_ini());
@@ -445,6 +453,36 @@ mod tests {
 
         assert!(!r.check_updates);
         assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn log_height_defaults_to_90() {
+        assert_eq!(Settings::default().log_height, 90.0);
+    }
+
+    #[test]
+    fn log_height_is_written_in_the_window_section() {
+        let ini = Settings::default().to_ini();
+
+        let lines = section_lines(&ini, "window");
+
+        assert!(lines.contains(&"log_height = 90"), "[window] lines: {lines:?}\n{ini}");
+    }
+
+    #[test]
+    fn invalid_log_height_is_reported_and_default_kept() {
+        let (r, bad) = Settings::from_ini("[window]\nlog_height = abc\n");
+
+        assert_eq!(bad, vec!["window.log_height".to_string()]);
+        assert_eq!(r.log_height, 90.0);
+    }
+
+    #[test]
+    fn log_height_below_20_is_reported_and_default_kept() {
+        let (r, bad) = Settings::from_ini("[window]\nlog_height = 10\n");
+
+        assert_eq!(bad, vec!["window.log_height".to_string()]);
+        assert_eq!(r.log_height, 90.0);
     }
 
     #[test]
