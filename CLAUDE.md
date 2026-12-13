@@ -23,7 +23,7 @@
 | `about.toml` | 第三者ライセンス一覧を作る cargo-about の設定（許可するライセンス、ビルド依存と開発依存の除外） |
 | `about.hbs` | 第三者ライセンス一覧のテキストを出す Handlebars テンプレート（loudnorm 自身は一覧に載せない。版を上げても一覧が変わらないようにするため） |
 | `THIRD_PARTY_LICENSES.txt` | 依存クレートの第三者ライセンス一覧（cargo-about の生成物。CI が作り直してコミットする。手で直さない） |
-| `LICENSE` | loudnorm 自身のライセンス（MIT） |
+| `LICENSE` | loudnorm 自身のライセンス（MIT。著作権の年は CI の `update-generated.yml` が JST の今年に更新する。年は手で直さない） |
 
 ## バージョンとリリース
 
@@ -41,12 +41,12 @@
         - 例: `main` 0.5.0、`develop` 0.5.2 のとき、`main` に緊急修正 0.5.1 を出して戻すと、`develop` は 0.5.3 になる。
         - 例: `main` 0.5.0、`develop` 0.5.1 のとき、`main` に緊急修正 0.5.1 を出して戻すと、版が同じでも `develop` は 0.5.2 になる。
       - 上がっていなければ、`main` の版をそのまま採る。
-      - CI やドキュメントだけの変更（CI が作る `THIRD_PARTY_LICENSES.txt` だけのコミットを含む）は版を上げないため、緊急修正の数に入らない（`about.toml`・`about.hbs` の変更は CI・ドキュメントの変更に含めないため、パッチを上げて数に入る）。
+      - CI やドキュメントだけの変更（CI が作る `THIRD_PARTY_LICENSES.txt` と `LICENSE` の年だけのコミットを含む）は版を上げないため、緊急修正の数に入らない（`about.toml`・`about.hbs` の変更は CI・ドキュメントの変更に含めないため、パッチを上げて数に入る）。
     - `main` と `develop` の merge-base から `main` に差分が無ければ（リリース直後など）、何もしない。
     - 版の行以外が衝突しなければ、`develop` から切ったブランチ（`backport/main-<main の 12 桁>-develop-<develop の 12 桁>`）に `main` をマージし、版を直して検査し、`build.yml` でビルド・テストしてから、マージコミットで自動でマージする。
       - `GITHUB_TOKEN` で作ったプルリクエストでは `ci.yml` が承認待ちになり自動では走らないため、ワークフローの中で版の検査とビルド・テストをする。
       - マージした後、置き換わった古いバックポートのプルリクエスト（今の `main` に含まれる `main` のコミットから作ったもの）を閉じる。
-      - この自動マージは `GITHUB_TOKEN` によるため push のワークフローが起動せず、マージ後の `THIRD_PARTY_LICENSES.txt` は `develop` への次の push まで古いことがある（`update-generated.yml` がその push で作り直す）。
+      - この自動マージは `GITHUB_TOKEN` によるため push のワークフローが起動せず、マージ後の `THIRD_PARTY_LICENSES.txt` と `LICENSE` の年は `develop` への次の push まで古いことがある（`update-generated.yml` がその push で作り直す）。
       - ビルドの間に `develop` が進んだときは、マージせずに失敗する。
         - Actions で Backport を `main` で手動実行（workflow_dispatch）し直す。
     - 次のときは、`main` を指すブランチ `backport/main-<main の 12 桁>` から `develop` へのプルリクエストを開いたまま残し、人に任せる（ワークフローは成功で終わる）。
@@ -56,7 +56,7 @@
     - 人に任せられたら、そのブランチに `develop` をマージして衝突を解き、ワークフローのジョブサマリーに出る版を `Cargo.toml` と `Cargo.lock` に設定して push する。
       - サマリーに版を計算できなかった旨が出たときは、版を上の規則で求める。
       - マージする直前に `develop` の版を確かめ、版を設定した後に進んでいれば、`develop` をマージし直して版を上の規則で求め直す。
-      - `THIRD_PARTY_LICENSES.txt` が衝突したら、どちらを採ってもよい（CI が `develop` への次の push で作り直す）。
+      - `THIRD_PARTY_LICENSES.txt` や `LICENSE` の年が衝突したら、どちらを採ってもよい（CI が `develop` への次の push で作り直す）。
       - `main` 自体には入れない。
       - このプルリクエストも「Create a merge commit」でマージする（squash / rebase にすると緊急修正が `develop` の履歴に入らず、次のリリースで同じ箇所が衝突するため）。
     - ワークフローが失敗したとき（ビルド・テストの失敗、`main` と `develop` の merge-base が複数あるときなど）は、ジョブのログで原因を確かめる。
@@ -65,8 +65,8 @@
         - 手で戻すときは、`main` を指すブランチを自分で作って `develop` をマージし、版を上の規則で求めて設定し、`develop` へのプルリクエストで出す（マージ直前の `develop` の版の確認と「Create a merge commit」でのマージは、人に任せられたときと同じ）。
     - ワークフローはブランチを force push しない（同名のブランチがすでにあれば、同じマージ結果なら使い回し、そうでなければ上書きしない）。
     - プルリクエストを作れるよう、リポジトリの Settings → Actions → General で「Allow GitHub Actions to create and approve pull requests」を有効にしておく。
-  - `main`・`develop` には、`update-generated.yml`（下記）が `THIRD_PARTY_LICENSES.txt` を直すプルリクエストを出して、マージすることがある。
-    - このコミットは `THIRD_PARTY_LICENSES.txt` だけを変えるので、版は上げない。
+  - `main`・`develop` には、`update-generated.yml`（下記）が `THIRD_PARTY_LICENSES.txt` と `LICENSE` の著作権の年を直すプルリクエストを出して、マージすることがある。
+    - このコミットは `THIRD_PARTY_LICENSES.txt` と `LICENSE` の年だけを変えるので、版は上げない。
     - マージが `GITHUB_TOKEN` によるため、push で起動する `release.yml`・`backport.yml` は動かない。
     - `main` にマージした後は、ワークフローが Backport を起動して `develop` に戻す。
     - このマージで `develop` → `main` のプルリクエストの head が進んでも、`ci.yml` は走り直さない。
@@ -185,13 +185,13 @@
 - `cargo test` で統計・設定まわりのユニットテストと、アイコン資産（`.ico` と `.icns` の各サイズ、256 px のエントリと `icon-256.png` の一致）の検査と、`vendor/` にフォントが無いことと sctk-adwaita の取得元の検査を実行する（`vendor/sctk-adwaita` のテスト（OS のフォントを引けない・読めないときに panic しない）はルートの `cargo test` では走らないので、`cargo test --package sctk-adwaita` で別に実行する。`build.yml` は Linux のジョブだけで実行する）。
 - `python3 -m unittest discover -s .github/scripts -p 'test_*.py'` で、版の計算とバックポートのマージのスクリプト（`.github/scripts/`）をテストする。
 - 依存（`Cargo.toml` / `Cargo.lock`）、`about.toml`・`about.hbs`、cargo-about の版を変えると、リポジトリの `THIRD_PARTY_LICENSES.txt` は古くなる（配布物の一覧は梱包時に `build.yml` が作るので古くならない）。
-  - `update-generated.yml` が、`main`・`develop` への push ごと（と手動実行）に一覧を作り直し、変わっていれば一時ブランチから PR を出して、マージコミットで自動でマージする。
+  - `update-generated.yml` が、`main`・`develop` への push ごと（と手動実行）に一覧を作り直して `LICENSE` の著作権の年を JST の今年（範囲にせず 1 つの年）にし、変わっていれば一時ブランチから PR を出して、マージコミットで自動でマージする。
     - 手で（エージェントも）作り直してコミットする必要はない（確かめたいときの手順は `CONTRIBUTING.md`）。
     - 作業ブランチにはコミットしない（コミットが PR の head になると、そこで CI が走らないため）。
       - 作業ブランチの一覧は、`main`・`develop` に入った後で直る。
     - 細かい挙動（ブランチが進んだときの見送り、一時ブランチの扱いなど）はワークフローのコメントに書いてある。
-    - 一覧を作れなかったとき（`accepted` にないライセンスの依存が入ったときなど）は失敗する。
-      - その依存を確かめて直す（下記）。
+    - 一覧を作れなかったとき（`accepted` にないライセンスの依存が入ったときなど）や、`LICENSE` に `Copyright (c) <年> ` の行が 1 つでないときは失敗する。
+      - 依存ならその依存を確かめて直し（下記）、`LICENSE` なら行を `Copyright (c) <年> <名前>` の形に直す。
   - cargo-about は `.github/actions/install-cargo-about` の composite action で入れる。
     - 版と、ダウンロードの sha256 は、この action の中の 1 か所に固定する（ワークフローには書かない）。
     - 上げるときは、この 2 つと `CONTRIBUTING.md` の版（本文と `cargo install` のコマンド）を一緒に直す。

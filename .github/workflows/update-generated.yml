@@ -1,4 +1,5 @@
-# Keeps the generated files of the repository up to date: THIRD_PARTY_LICENSES.txt, made from the dependencies with cargo-about.
+# Keeps the generated files of the repository up to date: THIRD_PARTY_LICENSES.txt, made from the dependencies with cargo-about,
+# and the copyright year in LICENSE (the current year in Japan, as a single year, not a range).
 # On every push to main or develop (and on demand for those two) it makes them again, and when that changes them:
 # - main and develop only take pull requests (repository ruleset), so the commit goes onto a temporary branch, a pull request
 #   is opened from it, and it is merged with a merge commit, as the backport workflow does.
@@ -49,6 +50,8 @@ jobs:
 
       # Writes each generated file into the working tree and lists, in the output "files", those that changed.
       # cargo-about downloads the crates it reads by itself, so no cargo fetch is needed.
+      # The year of LICENSE is the one in Japan (the runner runs in UTC); an existing range such as 2026-2027 becomes that year alone.
+      # TZ=JST-9 is a fixed offset, so it needs no tzdata (Japan has no daylight saving time).
       - name: Generate
         id: generate
         run: |
@@ -58,11 +61,20 @@ jobs:
             echo "files=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          generated=(THIRD_PARTY_LICENSES.txt)
+          generated=(THIRD_PARTY_LICENSES.txt LICENSE)
           cargo about generate --locked --fail --output-file "$RUNNER_TEMP/THIRD_PARTY_LICENSES.txt" about.hbs
           cp -- "$RUNNER_TEMP/THIRD_PARTY_LICENSES.txt" THIRD_PARTY_LICENSES.txt
 
-          # The files keep the CRLF line ends of some license texts (see .gitattributes), so git compares them byte for byte.
+          year=$(TZ=JST-9 date +%Y)
+          copyright='^Copyright \(c\) [0-9]{4}(-[0-9]{4})? '
+          found=$(grep --count --extended-regexp -- "$copyright" LICENSE || true)
+          if [[ "$found" != 1 ]]; then
+            echo "::error file=LICENSE::Expected exactly one line like \"Copyright (c) <year> <holder>\" in LICENSE, found ${found:-none}."
+            exit 1
+          fi
+          sed --regexp-extended --in-place -- "s/^(Copyright \(c\) )[0-9]{4}(-[0-9]{4})? /\1$year /" LICENSE
+
+          # THIRD_PARTY_LICENSES.txt keeps the CRLF line ends of some license texts (see .gitattributes), so git compares the files byte for byte.
           changed=$(git status --porcelain -- "${generated[@]}" | cut --characters=4-)
           echo "files=${changed//$'\n'/ }" >> "$GITHUB_OUTPUT"
           if [[ -z "$changed" ]]; then
@@ -70,7 +82,7 @@ jobs:
             {
               echo "## Update generated files"
               echo
-              echo "No change: ${generated[*]} is up to date."
+              echo "No change: ${generated[*]} are up to date."
             } >> "$GITHUB_STEP_SUMMARY"
           else
             git diff --stat -- "${generated[@]}"
