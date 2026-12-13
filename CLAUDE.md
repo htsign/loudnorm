@@ -70,6 +70,7 @@
     - マージが `GITHUB_TOKEN` によるため、push で起動する `release.yml`・`backport.yml` は動かない。
     - `main` にマージした後は、ワークフローが Backport を起動して `develop` に戻す。
     - このマージで `develop` → `main` のプルリクエストの head が進んでも、`ci.yml` は走り直さない。
+    - このプルリクエストのように `THIRD_PARTY_LICENSES.txt` と `LICENSE` だけを変えるプルリクエストでは、`ci.yml` を起動しない（`paths-ignore`。`GITHUB_TOKEN` で開いたプルリクエストの実行は承認待ちのまま期限切れになり、失敗として残るため）。
 - 変更のたびに `Cargo.toml` の `version` を上げ、`Cargo.lock` も更新する（CI は `--locked` でビルドする）。
   - バグ修正などの軽微な変更: パッチ（3 桁目）
     - UI の配置や操作の調整（スクロールバーの位置、ペインのリサイズなど）もパッチ。
