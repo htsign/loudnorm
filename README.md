@@ -24,11 +24,11 @@ GitHub Releases の配布ファイルから、お使いの OS と CPU に合う�
 
 ### Windows
 
-zip を展開し、`loudnorm.exe` を実行します。フォルダごと好きな場所に置けます。
+zip を展開すると、フォルダ `loudnorm-v<version>-<target>/` が作られ、中に `loudnorm.exe`、README、`licenses/` フォルダが入っています。`loudnorm.exe` を実行します。フォルダごと好きな場所に置けます。
 
 ### macOS
 
-zip を展開すると `loudnorm.app` が入っています。「アプリケーション」などへ置いて開きます。Intel Mac は `x86_64-apple-darwin`、Apple シリコンは `aarch64-apple-darwin` です。
+zip を展開すると、フォルダ `loudnorm-v<version>-<target>/` が作られ、中に `loudnorm.app`、README、`licenses/` フォルダが入っています。`loudnorm.app` を「アプリケーション」などへ置いて開きます。Intel Mac は `x86_64-apple-darwin`、Apple シリコンは `aarch64-apple-darwin` です。
 
 Developer ID での署名と公証はしていない（ad-hoc 署名のみ）ため、初回は macOS が開くのをブロックします。次のどちらかで開けます。
 
@@ -37,7 +37,7 @@ Developer ID での署名と公証はしていない（ad-hoc 署名のみ）た
 
 ### Linux
 
-tar.gz を展開すると、フォルダ `loudnorm-v<version>-<target>/` が作られ、中に AppImage（`loudnorm.AppImage`）と README が入っています。AppImage には実行権限が付いているので、そのまま起動できます。
+tar.gz を展開すると、フォルダ `loudnorm-v<version>-<target>/` が作られ、中に AppImage（`loudnorm.AppImage`）、README、`licenses/` フォルダが入っています。AppImage には実行権限が付いているので、そのまま起動できます。
 
 ```
 tar --extract --file loudnorm-v<version>-x86_64-unknown-linux-gnu.tar.gz
@@ -147,11 +147,13 @@ Opus はどの方法でも、ヘッダの出力ゲイン（Q7.8、1/256 dB 単�
 
 | 配布ファイル | 対象 |
 |---|---|
-| `loudnorm-v<version>-x86_64-pc-windows-msvc.zip` | Windows x64 |
-| `loudnorm-v<version>-aarch64-pc-windows-msvc.zip` | Windows ARM64 |
-| `loudnorm-v<version>-x86_64-unknown-linux-gnu.tar.gz` | Linux x64（`loudnorm.AppImage` と README。glibc 2.17 以降） |
+| `loudnorm-v<version>-x86_64-pc-windows-msvc.zip` | Windows x64（`loudnorm.exe`、README、`licenses/`） |
+| `loudnorm-v<version>-aarch64-pc-windows-msvc.zip` | Windows ARM64（同上） |
+| `loudnorm-v<version>-x86_64-unknown-linux-gnu.tar.gz` | Linux x64（`loudnorm.AppImage`、README、`licenses/`。glibc 2.17 以降） |
 | `loudnorm-v<version>-aarch64-unknown-linux-gnu.tar.gz` | Linux ARM64（同上） |
-| `loudnorm-v<version>-x86_64-apple-darwin.zip` | macOS Intel（`loudnorm.app` と README） |
+| `loudnorm-v<version>-x86_64-apple-darwin.zip` | macOS Intel（`loudnorm.app`、README、`licenses/`） |
 | `loudnorm-v<version>-aarch64-apple-darwin.zip` | macOS Apple シリコン（同上） |
 | `loudnorm-v<version>-src.tar.gz` / `-src.zip` | ソース |
 | `SHA256SUMS.txt` | 上記のチェックサム |
+
+Windows・macOS・Linux のどの配布ファイルにも、README の隣に `licenses/` フォルダがあります。loudnorm 自身のライセンス `LICENSE` と、依存クレートの第三者ライセンス一覧 `THIRD_PARTY_LICENSES.txt` が入っています。

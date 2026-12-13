@@ -1,0 +1,3 @@
+about.toml text eol=lf
+about.hbs text eol=lf
+THIRD_PARTY_LICENSES.txt -text linguist-generated
