@@ -55,7 +55,7 @@ def isolated_env():
 class Repo:
     def __init__(self, path):
         self.path = Path(path)
-        self.git("init", "-b", "main")
+        self.git("init", "--initial-branch=main")
         self.git("config", "user.name", "Test")
         self.git("config", "user.email", "test@example.com")
         self.write("Cargo.toml", CARGO_TOML.format(version="0.5.0"))
@@ -79,8 +79,8 @@ class Repo:
         self.write("Cargo.lock", cargo_lock(version))
 
     def commit(self, message):
-        self.git("add", "-A")
-        self.git("commit", "-m", message)
+        self.git("add", "--all")
+        self.git("commit", "--message", message)
 
     def read(self, name):
         return (self.path / name).read_text(encoding="utf-8")
@@ -89,11 +89,11 @@ class Repo:
         return self.git("rev-parse", "HEAD")
 
     def parents(self, ref="HEAD"):
-        return self.git("rev-list", "--parents", "-n", "1", ref).split()[1:]
+        return self.git("rev-list", "--parents", "--max-count=1", ref).split()[1:]
 
     def has_ref(self, ref):
         result = subprocess.run(
-            ["git", "rev-parse", "-q", "--verify", ref], cwd=self.path, env=isolated_env(), capture_output=True
+            ["git", "rev-parse", "--quiet", "--verify", ref], cwd=self.path, env=isolated_env(), capture_output=True
         )
         return result.returncode == 0
 
@@ -119,13 +119,13 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_3_and_keeps_head_when_main_only_merged_develop(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, develop"))
         repo.set_version("0.5.1")
         repo.commit("Change on develop")
         repo.git("switch", "main")
-        repo.git("merge", "--no-ff", "-m", "Release", "develop")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("merge", "--no-ff", "--message", "Release", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
 
         result = repo.run_script("main")
@@ -136,7 +136,7 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_merges_main_with_develop_version_raised_by_the_hotfix_count(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/app.rs", "// first\n")
         repo.set_version("0.5.1")
         repo.commit("First change on develop")
@@ -148,7 +148,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.set_version("0.5.1")
         repo.commit("Hotfix")
         main = repo.head()
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
 
         result = repo.run_script("main")
@@ -164,14 +164,14 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_takes_main_version_when_develop_version_has_not_moved(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("README.md", "docs\n")
         repo.commit("Docs on develop")
         repo.git("switch", "main")
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
         repo.set_version("0.5.1")
         repo.commit("Hotfix")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
 
         result = repo.run_script("main")
 
@@ -182,7 +182,7 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_raises_the_version_even_when_develop_and_main_have_the_same_version(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/app.rs", "// develop\n")
         repo.set_version("0.5.1")
         repo.commit("Change on develop")
@@ -190,7 +190,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
         repo.set_version("0.5.1")
         repo.commit("Hotfix")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
 
         result = repo.run_script("main")
 
@@ -201,7 +201,7 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_keeps_dependency_changes_from_both_sides_of_cargo_lock(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("Cargo.toml", CARGO_TOML.format(version="0.6.0"))
         repo.write("Cargo.lock", cargo_lock("0.6.0", bar="1.1.0"))
         repo.commit("Update bar on develop")
@@ -209,7 +209,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("Cargo.toml", CARGO_TOML.format(version="0.5.1"))
         repo.write("Cargo.lock", cargo_lock("0.5.1", foo="1.0.1"))
         repo.commit("Hotfix: update foo")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
 
         result = repo.run_script("main")
 
@@ -219,7 +219,7 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_2_and_leaves_no_merge_when_a_source_line_conflicts(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, develop"))
         repo.set_version("0.5.1")
         repo.commit("Change on develop")
@@ -227,7 +227,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
         repo.set_version("0.5.1")
         repo.commit("Hotfix")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
 
         result = repo.run_script("main")
@@ -241,7 +241,7 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_2_and_leaves_no_merge_when_a_dependency_line_in_cargo_toml_conflicts(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("Cargo.toml", CARGO_TOML.format(version="0.5.2").replace('foo = "1.0"', 'foo = "1.1"'))
         repo.write("Cargo.lock", cargo_lock("0.5.2"))
         repo.commit("Change foo on develop")
@@ -249,7 +249,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("Cargo.toml", CARGO_TOML.format(version="0.5.1").replace('foo = "1.0"', 'foo = "1.2"'))
         repo.write("Cargo.lock", cargo_lock("0.5.1"))
         repo.commit("Hotfix: change foo")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
 
         result = repo.run_script("main")
@@ -263,7 +263,7 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_1_without_a_traceback_when_the_hotfix_raised_the_minor(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/app.rs", "// develop\n")
         repo.set_version("0.5.1")
         repo.commit("Change on develop")
@@ -271,7 +271,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
         repo.set_version("0.6.0")
         repo.commit("Hotfix raising the minor")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
 
         result = repo.run_script("main")
@@ -292,7 +292,7 @@ class BackportMergeTest(unittest.TestCase):
         for name, args in cases:
             with self.subTest(name, args=args):
                 repo = self.make_repo()
-                repo.git("switch", "-c", "develop")
+                repo.git("switch", "--create", "develop")
                 repo.write("src/app.rs", "// develop\n")
                 repo.set_version("0.5.1")
                 repo.commit("Change on develop")
@@ -300,7 +300,7 @@ class BackportMergeTest(unittest.TestCase):
                 repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
                 repo.set_version("0.5.1")
                 repo.commit("Hotfix")
-                repo.git("switch", "-c", "backport", "develop")
+                repo.git("switch", "--create", "backport", "develop")
                 head = repo.head()
 
                 result = repo.run_script(*args)
@@ -318,7 +318,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("Cargo.toml", cargo_toml("0.5.0"))
         repo.write("Cargo.lock", cargo_lock("0.5.0", bar="0.5.1"))
         repo.commit("Dependencies with the same version as the hotfix")
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("Cargo.toml", cargo_toml("0.5.2"))
         repo.write("Cargo.lock", cargo_lock("0.5.2", bar="0.5.1"))
         repo.commit("Change on develop")
@@ -327,7 +327,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("Cargo.toml", cargo_toml("0.5.1"))
         repo.write("Cargo.lock", cargo_lock("0.5.1", bar="0.5.1"))
         repo.commit("Hotfix")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
 
         result = repo.run_script("main")
 
@@ -338,11 +338,11 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_3_and_keeps_head_when_main_is_the_merge_base(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/app.rs", "// develop\n")
         repo.set_version("0.5.1")
         repo.commit("Change on develop")
-        repo.git("switch", "-c", "backport")
+        repo.git("switch", "--create", "backport")
         head = repo.head()
 
         result = repo.run_script("main")
@@ -355,7 +355,7 @@ class BackportMergeTest(unittest.TestCase):
         repo = self.repo
         repo.write("src/lib.rs", "pub fn f() {}\n")
         repo.commit("Add lib.rs")
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, develop"))
         repo.write("src/lib.rs", "pub fn f() { /* develop */ }\n")
         repo.set_version("0.5.2")
@@ -365,7 +365,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("src/lib.rs", "pub fn f() { /* hotfix */ }\n")
         repo.set_version("0.5.1")
         repo.commit("Hotfix")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
 
         result = repo.run_script("main")
@@ -379,7 +379,7 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_1_and_keeps_local_changes_when_git_merge_refuses_to_start(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/app.rs", "// develop\n")
         repo.set_version("0.5.1")
         repo.commit("Change on develop")
@@ -387,7 +387,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("src/new.rs", "// hotfix\n")
         repo.set_version("0.5.1")
         repo.commit("Hotfix adding new.rs")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
         repo.write("src/new.rs", "local\n")
 
@@ -405,7 +405,7 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_1_when_there_are_multiple_merge_bases(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/app.rs", "// develop\n")
         repo.commit("Change on develop")
         develop = repo.head()
@@ -413,16 +413,16 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("src/lib.rs", "// main\n")
         repo.commit("Change on main")
         main = repo.head()
-        repo.git("merge", "--no-ff", "-m", "Merge develop into main", develop)
+        repo.git("merge", "--no-ff", "--message", "Merge develop into main", develop)
         repo.git("switch", "develop")
-        repo.git("merge", "--no-ff", "-m", "Merge main into develop", main)
+        repo.git("merge", "--no-ff", "--message", "Merge main into develop", main)
         repo.set_version("0.5.2")
         repo.commit("Raise the version on develop")
         repo.git("switch", "main")
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
         repo.set_version("0.5.1")
         repo.commit("Hotfix")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
         self.assertGreaterEqual(len(repo.git("merge-base", "--all", "HEAD", "main").split()), 2)
 
@@ -436,14 +436,14 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_2_when_main_deletes_cargo_lock_that_develop_modified(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.set_version("0.5.2")
         repo.commit("Raise the version on develop")
         repo.git("switch", "main")
         repo.write("Cargo.toml", CARGO_TOML.format(version="0.5.1"))
-        repo.git("rm", "-q", "Cargo.lock")
+        repo.git("rm", "--quiet", "Cargo.lock")
         repo.commit("Hotfix deleting Cargo.lock")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
 
         result = repo.run_script("main")
@@ -457,7 +457,7 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_1_without_a_traceback_when_main_ref_does_not_exist(self):
         repo = self.repo
-        repo.git("switch", "-c", "backport")
+        repo.git("switch", "--create", "backport")
         head = repo.head()
 
         result = repo.run_script("no-such-ref")
@@ -469,7 +469,7 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_1_and_keeps_the_merge_in_progress_when_one_is_already_running(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/app.rs", "// develop\n")
         repo.set_version("0.5.1")
         repo.commit("Change on develop")
@@ -477,8 +477,8 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
         repo.set_version("0.5.1")
         repo.commit("Hotfix")
-        repo.git("switch", "-c", "backport", "develop")
-        repo.git("switch", "-c", "other")
+        repo.git("switch", "--create", "backport", "develop")
+        repo.git("switch", "--create", "other")
         repo.write("src/other.rs", "// other\n")
         repo.commit("Change on other")
         other = repo.head()
@@ -496,14 +496,14 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_exits_with_1_and_leaves_no_merge_when_a_file_operation_fails_after_starting_it(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/app.rs", "// develop\n")
         repo.commit("Change on develop")
         repo.git("switch", "main")
         repo.write("Cargo.toml", CARGO_TOML.format(version="0.5.1"))
-        repo.git("rm", "-q", "Cargo.lock")
+        repo.git("rm", "--quiet", "Cargo.lock")
         repo.commit("Hotfix deleting Cargo.lock")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
 
         result = repo.run_script("main")
@@ -526,7 +526,7 @@ class BackportMergeTest(unittest.TestCase):
         for name, path, local, staged, hotfix_raises_version in cases:
             with self.subTest(name):
                 repo = self.make_repo()
-                repo.git("switch", "-c", "develop")
+                repo.git("switch", "--create", "develop")
                 repo.write("src/app.rs", "// develop\n")
                 repo.commit("Change on develop")
                 repo.git("switch", "main")
@@ -536,7 +536,7 @@ class BackportMergeTest(unittest.TestCase):
                 else:
                     repo.write("README.md", "docs\n")
                 repo.commit("Hotfix")
-                repo.git("switch", "-c", "backport", "develop")
+                repo.git("switch", "--create", "backport", "develop")
                 head = repo.head()
                 repo.write(path, local)
                 if staged:
@@ -558,7 +558,7 @@ class BackportMergeTest(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "the hooks are shell scripts, which git on Windows does not run as written here")
     def test_exits_with_1_and_aborts_the_merge_when_git_fails_after_starting_it(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.write("src/app.rs", "// develop\n")
         repo.set_version("0.5.1")
         repo.commit("Change on develop")
@@ -566,7 +566,7 @@ class BackportMergeTest(unittest.TestCase):
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
         repo.set_version("0.5.1")
         repo.commit("Hotfix")
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         hooks = repo.path / ".git" / "hooks"
         hooks.mkdir(exist_ok=True)
         for name in ("pre-merge-commit", "pre-commit"):
@@ -585,13 +585,13 @@ class BackportMergeTest(unittest.TestCase):
 
     def test_creates_a_merge_commit_instead_of_fast_forwarding(self):
         repo = self.repo
-        repo.git("switch", "-c", "develop")
+        repo.git("switch", "--create", "develop")
         repo.git("switch", "main")
         repo.write("src/main.rs", MAIN_RS.replace("hello", "hello, hotfix"))
         repo.set_version("0.5.1")
         repo.commit("Hotfix")
         main = repo.head()
-        repo.git("switch", "-c", "backport", "develop")
+        repo.git("switch", "--create", "backport", "develop")
         head = repo.head()
 
         result = repo.run_script("main")
