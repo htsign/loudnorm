@@ -70,7 +70,7 @@ def resolve_by_version(path, name, version):
             file = Path(tmp) / str(stage)
             file.write_text(text, encoding="utf-8", newline="\n")
             files.append(str(file))
-        merged = git("merge-file", "-p", *files, check=False)
+        merged = git("merge-file", "--stdout", *files, check=False)
     if merged.returncode != 0:
         return False
     Path(path).write_text(merged.stdout, encoding="utf-8", newline="\n")
@@ -86,7 +86,7 @@ def set_version(path, name, version):
 
 
 def merge_in_progress():
-    return git("rev-parse", "-q", "--verify", "MERGE_HEAD", check=False).returncode == 0
+    return git("rev-parse", "--quiet", "--verify", "MERGE_HEAD", check=False).returncode == 0
 
 
 def backport(main_ref):
@@ -120,7 +120,7 @@ def backport(main_ref):
         sys.exit(2)
     for path in VERSIONED_FILES:
         set_version(path, name, version)
-    git("commit", "-m", f"Backport {main_ref} into develop as v{version}")
+    git("commit", "--message", f"Backport {main_ref} into develop as v{version}")
     print(version)
 
 
