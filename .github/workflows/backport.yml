@@ -44,7 +44,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Test the scripts
-        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+        run: python3 -m unittest discover --start-directory .github/scripts --pattern 'test_*.py'
 
       # The branch of a merge result is named after both commits it is made of, so that a run for a newer develop never has to
       # overwrite the branch of an older one. The branch of a conflict points at main itself, named after main only.
@@ -208,14 +208,14 @@ jobs:
           fi
           # A rerun finds the pull request it opened before; its title follows the result of this run.
           created=false
-          found=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" -f head="$GITHUB_REPOSITORY_OWNER:$branch" -f state=open --jq '.[0] // empty | [.number, .title] | @tsv')
+          found=$(gh api --method GET "repos/$GITHUB_REPOSITORY/pulls" --raw-field head="$GITHUB_REPOSITORY_OWNER:$branch" --raw-field state=open --jq '.[0] // empty | [.number, .title] | @tsv')
           if [[ -z "$found" ]]; then
-            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls" -f head="$branch" -f base=develop -f title="$title" -f body='' --jq .number)
+            pr=$(gh api "repos/$GITHUB_REPOSITORY/pulls" --raw-field head="$branch" --raw-field base=develop --raw-field title="$title" --raw-field body='' --jq .number)
             created=true
           else
             pr=${found%%$'\t'*}
             if [[ "${found#*$'\t'}" != "$title" ]]; then
-              gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" -f title="$title" > /dev/null
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$pr" --raw-field title="$title" > /dev/null
             fi
           fi
           echo "pr=$pr" >> "$GITHUB_OUTPUT"
@@ -344,7 +344,7 @@ jobs:
           # A merge commit, never squash or rebase: with those the hotfix would not enter develop's history,
           # and the next release (develop -> main) would conflict at the same lines again.
           # sha makes the API refuse if the pull request moved on after the build that was run for this commit.
-          gh api --method PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" -f merge_method=merge -f sha="$SHA"
+          gh api --method PUT "repos/$GITHUB_REPOSITORY/pulls/$PR/merge" --raw-field merge_method=merge --raw-field sha="$SHA"
 
       # The pull requests that prepare chose (open ones made for a commit of main that main now holds): this one replaces them.
       # Re-running failed jobs reuses prepare's outputs, so the list is the one judged against the main of the first run.
@@ -352,7 +352,7 @@ jobs:
         run: |
           for n in $SUPERSEDE; do
             # The backport is already merged; failing to tidy up must not fail the run.
-            gh api "repos/$GITHUB_REPOSITORY/issues/$n/comments" -f body="Superseded by #$PR." > /dev/null &&
-              gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$n" -f state=closed > /dev/null ||
+            gh api "repos/$GITHUB_REPOSITORY/issues/$n/comments" --raw-field body="Superseded by #$PR." > /dev/null &&
+              gh api --method PATCH "repos/$GITHUB_REPOSITORY/pulls/$n" --raw-field state=closed > /dev/null ||
               echo "::warning::Could not close the superseded pull request #$n."
           done

@@ -77,7 +77,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Test the scripts
-        run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
+        run: python3 -m unittest discover --start-directory .github/scripts --pattern 'test_*.py'
 
   release-notes:
     # Pull requests from forks get a read-only token, which the generate-notes API refuses.
@@ -98,5 +98,5 @@ jobs:
             echo "## Release notes preview for v$v"
             echo
             gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
-              -f tag_name="v$v" -f target_commitish="${{ github.event.pull_request.head.sha }}" --jq .body
+              --raw-field tag_name="v$v" --raw-field target_commitish="${{ github.event.pull_request.head.sha }}" --jq .body
           } >> "$GITHUB_STEP_SUMMARY"
