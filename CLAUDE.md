@@ -101,6 +101,10 @@
   - ただし Issue を起点にするときは、本文に `closes #<Issue の番号>` の行だけを書く。
     - 複数の Issue を閉じるときは、Issue ごとに 1 行ずつ書く。
     - Issue の一部だけに対応するときは、先にその部分の sub-issue を立て、それを起点にする。
+- Issue の解決に取り掛かるときは、起点にする Issue（複数ならそれぞれ。起点が sub-issue なら、その親の Issue も）のステータス（REST API の Issue の `status`）を In progress にする。
+  - 変えられないときは、その旨をユーザーに伝えて作業を続ける。
+    - ただし Claude Code の permissions の deny・フック・auto モードの判定に止められたときは、作業を中断してユーザーに報告する。
+    - ほかの手段（ラベル、コメント、Projects のステータスなど）で代用しない。
 
 ## 実装方針
 
